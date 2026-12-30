@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { LogOut, RefreshCw, SlidersHorizontal, X } from "lucide-react";
 import { SelectedCharacterId } from "./CharacterSelectScreen";
 import { CalibrationResult } from "@/lib/pipo-ble";
+import { preloadChibiCharacters } from "@/lib/chibi-loader";
 
 export interface GameMenuItem {
   id: string;
@@ -16,25 +17,25 @@ const GAME_ITEMS: GameMenuItem[] = [
   {
     id: "aksara-wizard",
     title: "AksaraWizard",
-    image: "/assets/aksara-wizard.png",
+    image: "/assets/aksara-wizard.webp",
     desc: "Tebak dan susun aksara Nusantara dengan kekuatan sihir gerakan tanganmu!",
   },
   {
     id: "pile-trash",
     title: "PileTrash",
-    image: "/assets/pile-trash.png",
+    image: "/assets/pile-trash.webp",
     desc: "Pilah sampah organik, anorganik, dan daur ulang ke tempat yang tepat!",
   },
   {
     id: "objection",
     title: "Objection!",
-    image: "/assets/objection.png",
+    image: "/assets/objection.webp",
     desc: "Uji pengetahuan Pancasila dan kewarganegaraan lewat debat seru!",
   },
   {
     id: "dance",
     title: "Dance",
-    image: "/assets/dance.png",
+    image: "/assets/dance.webp",
     desc: "Ikuti irama musik dan gerakkan gelang sensor Pipo bersama temanmu!",
   },
 ];
@@ -46,6 +47,7 @@ interface GameMenuScreenProps {
   calibration?: CalibrationResult | null;
   onRecalibrate?: () => void;
   onChangeCharacter: () => void;
+  onSelectGame?: (game: GameMenuItem) => void;
   onLogout: () => void;
 }
 
@@ -56,12 +58,18 @@ export function GameMenuScreen({
   calibration,
   onRecalibrate,
   onChangeCharacter,
+  onSelectGame,
   onLogout,
 }: GameMenuScreenProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const targetScrollRef = useRef(0);
   const [profileOpen, setProfileOpen] = useState(false);
   const [selectedGame, setSelectedGame] = useState<GameMenuItem | null>(null);
+
+  // Preload model 3D karakter di background agar lobby Objection langsung tampil 3D tanpa jeda
+  useEffect(() => {
+    preloadChibiCharacters();
+  }, []);
 
   // Smooth horizontal scroll mengikuti posisi kursor
   useEffect(() => {
@@ -125,7 +133,7 @@ export function GameMenuScreen({
         style={{ padding: "22px 34px 10px 34px" }}
       >
         <img
-          src="/assets/logo-pipo.png"
+          src="/assets/logo-pipo.webp"
           alt="Logo PiPo"
           style={{ width: 155, height: "auto" }}
           className="select-none"
@@ -179,8 +187,8 @@ export function GameMenuScreen({
                   <img
                     src={
                       character === "dirga"
-                        ? "/assets/boychara-1.png"
-                        : "/assets/girlchara-1.png"
+                        ? "/assets/boychara-1.webp"
+                        : "/assets/girlchara-1.webp"
                     }
                     alt={character}
                     style={{
@@ -289,7 +297,13 @@ export function GameMenuScreen({
             <button
               key={game.id}
               type="button"
-              onClick={() => setSelectedGame(game)}
+              onClick={() => {
+                if (onSelectGame) {
+                  onSelectGame(game);
+                } else {
+                  setSelectedGame(game);
+                }
+              }}
               aria-label={game.title}
               className="relative shrink-0 cursor-pointer transition-transform duration-300 ease-out hover:-translate-y-2 hover:scale-[1.03] active:scale-[0.98] focus:outline-none"
               style={{

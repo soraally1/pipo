@@ -416,14 +416,14 @@ export function CalibrationScreen({
         aria-hidden="true"
         className="pointer-events-none fixed -top-[4%] -left-[3%] z-0 w-[20%] min-w-[140px] max-w-[300px] animate-cloud-left opacity-80"
       >
-        <img src="/assets/awan-2.svg" alt="" className="w-full h-auto block -rotate-[5deg]" />
+        <img src="/assets/awan-2.webp" alt="" className="w-full h-auto block -rotate-[5deg]" />
       </div>
       <div
         aria-hidden="true"
         className="pointer-events-none fixed -top-[2%] -right-[3%] z-0 w-[18%] min-w-[130px] max-w-[270px] animate-cloud-right opacity-80"
       >
         <img
-          src="/assets/awan-2.svg"
+          src="/assets/awan-2.webp"
           alt=""
           className="w-full h-auto block -scale-x-100 rotate-[10deg]"
         />
