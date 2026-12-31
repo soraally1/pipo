@@ -1,0 +1,98 @@
+﻿{
+    "categories":  {
+                       "Organik":  [
+                                       "Organik/apple_core.glb",
+                                       "Organik/autumn_leaves.glb",
+                                       "Organik/banana_peel.glb"
+                                   ],
+                       "Anorganik":  [
+                                         "Anorganik/crumpled_paper.glb",
+                                         "Anorganik/plastic_bag.glb",
+                                         "Anorganik/plastic_bottle.glb",
+                                         "Anorganik/soda_can.glb"
+                                     ],
+                       "Residu":  [
+                                      "Residu/broken_mug.glb",
+                                      "Residu/cigarette.glb"
+                                  ],
+                       "B3":  [
+                                  "B3/battery.glb",
+                                  "B3/lightbulb.glb",
+                                  "B3/spray_can.glb"
+                              ]
+                   },
+    "items":  [
+                  {
+                      "name":  "apple_core",
+                      "category":  "Organik",
+                      "file":  "Organik/apple_core.glb",
+                      "bytes":  384692
+                  },
+                  {
+                      "name":  "autumn_leaves",
+                      "category":  "Organik",
+                      "file":  "Organik/autumn_leaves.glb",
+                      "bytes":  298964
+                  },
+                  {
+                      "name":  "banana_peel",
+                      "category":  "Organik",
+                      "file":  "Organik/banana_peel.glb",
+                      "bytes":  345876
+                  },
+                  {
+                      "name":  "crumpled_paper",
+                      "category":  "Anorganik",
+                      "file":  "Anorganik/crumpled_paper.glb",
+                      "bytes":  433248
+                  },
+                  {
+                      "name":  "plastic_bag",
+                      "category":  "Anorganik",
+                      "file":  "Anorganik/plastic_bag.glb",
+                      "bytes":  328776
+                  },
+                  {
+                      "name":  "plastic_bottle",
+                      "category":  "Anorganik",
+                      "file":  "Anorganik/plastic_bottle.glb",
+                      "bytes":  332212
+                  },
+                  {
+                      "name":  "soda_can",
+                      "category":  "Anorganik",
+                      "file":  "Anorganik/soda_can.glb",
+                      "bytes":  419584
+                  },
+                  {
+                      "name":  "broken_mug",
+                      "category":  "Residu",
+                      "file":  "Residu/broken_mug.glb",
+                      "bytes":  427984
+                  },
+                  {
+                      "name":  "cigarette",
+                      "category":  "Residu",
+                      "file":  "Residu/cigarette.glb",
+                      "bytes":  274876
+                  },
+                  {
+                      "name":  "battery",
+                      "category":  "B3",
+                      "file":  "B3/battery.glb",
+                      "bytes":  227208
+                  },
+                  {
+                      "name":  "lightbulb",
+                      "category":  "B3",
+                      "file":  "B3/lightbulb.glb",
+                      "bytes":  339492
+                  },
+                  {
+                      "name":  "spray_can",
+                      "category":  "B3",
+                      "file":  "B3/spray_can.glb",
+                      "bytes":  287360
+                  }
+              ]
+}

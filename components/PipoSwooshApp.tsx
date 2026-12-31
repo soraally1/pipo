@@ -13,6 +13,7 @@ import { CalibrationScreen } from "./CalibrationScreen";
 import { GameMenuItem, GameMenuScreen } from "./GameMenuScreen";
 import { ObjectionSetupScreen } from "./ObjectionSetupScreen";
 import { ObjectionGameScreen } from "./ObjectionGameScreen";
+import { PileTrashGameScreen } from "./PileTrashGameScreen";
 import { OnboardingStep, PlayerProfile } from "@/lib/types";
 import { CalibrationResult, loadCalibrationData } from "@/lib/pipo-ble";
 import { auth } from "@/lib/firebase";
@@ -37,6 +38,7 @@ type AppStep =
   | OnboardingStep
   | "player-setup"
   | "objection-game"
+  | "pile-trash-game"
   | "game-soon";
 
 export function PipoSwooshApp() {
@@ -357,6 +359,8 @@ export function PipoSwooshApp() {
         onStartGame={() => {
           if (selectedGame.id === "objection") {
             setStep("objection-game");
+          } else if (selectedGame.id === "pile-trash") {
+            setStep("pile-trash-game");
           } else {
             setStep("game-soon");
           }
@@ -368,6 +372,18 @@ export function PipoSwooshApp() {
   if (step === "objection-game") {
     return (
       <ObjectionGameScreen
+        p1Name={profile?.nama ?? "Player 1"}
+        p2Name={selectedCharacter === "dirga" ? "Nita" : "Dirga"}
+        p1Character={selectedCharacter}
+        p2Character={selectedCharacter === "dirga" ? "nita" : "dirga"}
+        onBack={() => setStep("player-setup")}
+      />
+    );
+  }
+
+  if (step === "pile-trash-game") {
+    return (
+      <PileTrashGameScreen
         p1Name={profile?.nama ?? "Player 1"}
         p2Name={selectedCharacter === "dirga" ? "Nita" : "Dirga"}
         p1Character={selectedCharacter}
