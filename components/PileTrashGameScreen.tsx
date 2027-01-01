@@ -18,9 +18,17 @@ import {
   CalibrationResult,
   PipoBleManager,
   SensorSample,
+  getSharedPipoBle,
   loadCalibrationData,
 } from "@/lib/pipo-ble";
-import { playTone } from "@/lib/sound";
+import {
+  playSfx,
+  preloadSfx,
+  setBgmMuted,
+  setBgmVolume,
+  startBgm,
+  stopBgm,
+} from "@/lib/sound";
 import { SelectedCharacterId } from "./CharacterSelectScreen";
 
 export type TrashCategory = "B3" | "Anorganik" | "Residu" | "Organik";
@@ -46,7 +54,7 @@ interface BinConfig {
   yOffset: number;
 }
 
-// Urutan kiri -> kanan sesuai mockup Figma: Merah (B3), Kuning (Anorganik), Abu (Residu), Hijau (Organik)
+// Urutan kiri -> kanan dirapatkan di tengah agar area bidik & lempar tidak terlalu lebar
 const BIN_CONFIGS: BinConfig[] = [
   {
     category: "B3",
@@ -55,7 +63,7 @@ const BIN_CONFIGS: BinConfig[] = [
     label: "B3",
     accent: "#E5534B",
     bgTint: "#FFE3E0",
-    xOffset: -1.45,
+    xOffset: -1.02,
     yOffset: -0.02,
   },
   {
@@ -65,7 +73,7 @@ const BIN_CONFIGS: BinConfig[] = [
     label: "Anorganik",
     accent: "#F2A900",
     bgTint: "#FFF3CC",
-    xOffset: -0.48,
+    xOffset: -0.34,
     yOffset: 0.04,
   },
   {
@@ -75,7 +83,7 @@ const BIN_CONFIGS: BinConfig[] = [
     label: "Residu",
     accent: "#7C7876",
     bgTint: "#EFECE9",
-    xOffset: 0.48,
+    xOffset: 0.34,
     yOffset: 0.04,
   },
   {
@@ -85,7 +93,7 @@ const BIN_CONFIGS: BinConfig[] = [
     label: "Organik",
     accent: "#5AA44E",
     bgTint: "#E5F5E1",
-    xOffset: 1.45,
+    xOffset: 1.02,
     yOffset: -0.05,
   },
 ];
@@ -118,6 +126,74 @@ const TRASH_LABELS_ID: Record<string, string> = {
 };
 
 const ROUND_DURATION_SEC = 60;
+const INITIAL_TRASH_QUOTA = 10;
+
+// Proyeksi horizontal pusat 4 tong (z = -1.25) ke bidang tangan (z = 1.55) dari kamera (z = 3.5)
+const HAND_PLANE_RATIO = (3.5 - 1.55) / (3.5 - -1.25); // ~0.4105
+const BIN_HAND_X = BIN_CONFIGS.map((b) => b.xOffset * HAND_PLANE_RATIO);
+const BIN_MID_X = [
+  (BIN_HAND_X[0] + BIN_HAND_X[1]) / 2,
+  (BIN_HAND_X[1] + BIN_HAND_X[2]) / 2,
+  (BIN_HAND_X[2] + BIN_HAND_X[3]) / 2,
+];
+const HAND_YAW_TO_X = 1.0;
+// Batas X dirapatkan mengikuti klaster 4 tong di tengah agar tangan selalu terlihat penuh & dekat ke tong
+const HAND_MAX_X = 0.46;
+const BIN_HYSTERESIS_X = 0.02;
+const TILT_FULL_SCALE_RAD = 0.3; // ~17° miring kiri/kanan = langsung menjangkau tong ujung
+const MOTION_MAP_STORAGE_KEY = "pipo_motion_map_v1";
+
+interface MotionAxisMap {
+  origin: [number, number, number];
+  dir: [number, number, number];
+  halfSpan: number;
+}
+
+function loadMotionMaps(): Partial<Record<"p1" | "p2", MotionAxisMap>> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(MOTION_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<Record<"p1" | "p2", MotionAxisMap>>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveMotionMaps(maps: Partial<Record<"p1" | "p2", MotionAxisMap>>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(MOTION_MAP_STORAGE_KEY, JSON.stringify(maps));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function resolveBinWithHysteresis(smoothX: number, curBin: number): number {
+  if (curBin === 0) {
+    if (smoothX > BIN_MID_X[2] + BIN_HYSTERESIS_X) return 3;
+    if (smoothX > BIN_MID_X[1] + BIN_HYSTERESIS_X) return 2;
+    if (smoothX > BIN_MID_X[0] + BIN_HYSTERESIS_X) return 1;
+    return 0;
+  }
+  if (curBin === 1) {
+    if (smoothX < BIN_MID_X[0] - BIN_HYSTERESIS_X) return 0;
+    if (smoothX > BIN_MID_X[2] + BIN_HYSTERESIS_X) return 3;
+    if (smoothX > BIN_MID_X[1] + BIN_HYSTERESIS_X) return 2;
+    return 1;
+  }
+  if (curBin === 2) {
+    if (smoothX < BIN_MID_X[0] - BIN_HYSTERESIS_X) return 0;
+    if (smoothX < BIN_MID_X[1] - BIN_HYSTERESIS_X) return 1;
+    if (smoothX > BIN_MID_X[2] + BIN_HYSTERESIS_X) return 3;
+    return 2;
+  }
+  if (smoothX < BIN_MID_X[0] - BIN_HYSTERESIS_X) return 0;
+  if (smoothX < BIN_MID_X[1] - BIN_HYSTERESIS_X) return 1;
+  if (smoothX < BIN_MID_X[2] - BIN_HYSTERESIS_X) return 2;
+  return 3;
+}
 
 type ActionCardId = "fast-up" | "add-trash" | "slow-motion" | "swap-bins";
 
@@ -160,7 +236,7 @@ const ACTION_CARDS: ActionCardDef[] = [
   },
 ];
 
-type GamePhase = "guide" | "shuffling" | "dealing" | "playing" | "gameover";
+type GamePhase = "guide" | "shuffling" | "dealing" | "centering" | "playing" | "gameover";
 
 interface PileTrashGameScreenProps {
   p1Name?: string;
@@ -185,7 +261,7 @@ interface PlayerHudState {
   fastUpRemaining: number; // >0 means opponent sped up this player's clock
   slowMoRemaining: number; // >0 means this player slowed their own clock
   extraTrashAlert: number;
-  feedback: { text: string; ok: boolean; key: number } | null;
+  feedback: { text: string; ok: boolean; key: string } | null;
 }
 
 interface BinRuntime {
@@ -267,18 +343,368 @@ export function PileTrashGameScreen({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+
+  useEffect(() => {
+    preloadSfx([
+      "ui_select",
+      "ui_confirm",
+      "victory",
+      "countdown_tick",
+      "countdown_go",
+      "card_shuffle",
+      "trash_throw",
+      "trash_correct",
+      "trash_wrong",
+      "card_fast_up",
+      "card_slow_mo",
+      "card_add_trash",
+      "card_swap_bins",
+    ]);
+  }, []);
   const [phase, setPhase] = useState<GamePhase>("guide");
+  const [centerCountdown, setCenterCountdown] = useState<number>(3);
+  const [cardShowcase, setCardShowcase] = useState<{
+    card: ActionCardDef;
+    actorName: string;
+    actorKey: "p1" | "p2";
+    targetKey: "p1" | "p2";
+    isAttack: boolean;
+    id: number;
+  } | null>(null);
+  const [opponentHitFx, setOpponentHitFx] = useState<{
+    targetKey: "p1" | "p2";
+    color: string;
+    label: string;
+    id: number;
+  } | null>(null);
   const [roundNumber, setRoundNumber] = useState(1);
   const [wins, setWins] = useState<{ p1: number; p2: number }>({ p1: 0, p2: 0 });
   const [calibrationData] = useState<CalibrationResult | null>(() =>
     loadCalibrationData()
   );
-  const [bleConnected, setBleConnected] = useState<{ p1: boolean; p2: boolean }>({
+  const [bleConnected, setBleConnected] = useState<{ p1: boolean; p2: boolean }>(() => {
+    const st = getSharedPipoBle().getConnectionState();
+    return { p1: st.leftConnected, p2: st.rightConnected };
+  });
+  const uidCounterRef = useRef(0);
+  const nextUniqueKey = useCallback((prefix: string) => {
+    uidCounterRef.current += 1;
+    return `${prefix}-${Date.now()}-${uidCounterRef.current}`;
+  }, []);
+  const shuffleTimerRef = useRef<number[]>([]);
+  const bleRef = useRef<PipoBleManager | null>(null);
+  const liveSensorRef = useRef<{
+    p1: SensorSample | null;
+    p2: SensorSample | null;
+  }>({ p1: null, p2: null });
+  const gestureGuardRef = useRef<{
+    prevTouch: Record<"p1" | "p2", boolean>;
+    lastTapAt: Record<"p1" | "p2", number>;
+    lastThrowAt: Record<"p1" | "p2", number>;
+    throwArmed: Record<"p1" | "p2", boolean>;
+    throwLockUntil: Record<"p1" | "p2", number>;
+    manualOverrideUntil: Record<"p1" | "p2", number>;
+    lastPacketAt: Record<"p1" | "p2", number>;
+  }>({
+    prevTouch: { p1: false, p2: false },
+    lastTapAt: { p1: 0, p2: 0 },
+    lastThrowAt: { p1: 0, p2: 0 },
+    throwArmed: { p1: true, p2: true },
+    throwLockUntil: { p1: 0, p2: 0 },
+    manualOverrideUntil: { p1: 0, p2: 0 },
+    lastPacketAt: { p1: 0, p2: 0 },
+  });
+  const handPoseRef = useRef<{
+    p1: { pitch: number; roll: number; yaw: number; tiltDeg: number };
+    p2: { pitch: number; roll: number; yaw: number; tiltDeg: number };
+  }>({
+    p1: { pitch: 0, roll: 0, yaw: 0, tiltDeg: 0 },
+    p2: { pitch: 0, roll: 0, yaw: 0, tiltDeg: 0 },
+  });
+  const baseTiltRef = useRef<{
+    p1: { roll: number; pitch: number; samples: number; sumR: number; sumP: number };
+    p2: { roll: number; pitch: number; samples: number; sumR: number; sumP: number };
+  }>({
+    p1: { roll: 0, pitch: 0, samples: 0, sumR: 0, sumP: 0 },
+    p2: { roll: 0, pitch: 0, samples: 0, sumR: 0, sumP: 0 },
+  });
+  const phaseChangedAtRef = useRef<number>(0);
+  const roundNumberRef = useRef<number>(1);
+  const onBackRef = useRef(onBack);
+  const startShuffleRef = useRef<() => void>(() => {});
+  const setupNewRoundRef = useRef<(round: number, showGuide?: boolean) => void>(
+    () => {}
+  );
+  const gyroBiasRef = useRef<{
+    p1: { gx: number; gy: number; gz: number };
+    p2: { gx: number; gy: number; gz: number };
+  }>({
+    p1: { gx: 0, gy: 0, gz: 0 },
+    p2: { gx: 0, gy: 0, gz: 0 },
+  });
+  const motionConfigRef = useRef<{
+    p1: { axis: "x" | "y"; invert: boolean };
+    p2: { axis: "x" | "y"; invert: boolean };
+  }>({
+    p1: { axis: "x", invert: false },
+    p2: { axis: "x", invert: false },
+  });
+  const [sensorPanelOpen, setSensorPanelOpen] = useState(false);
+  const [sensorDebug, setSensorDebug] = useState<{
+    p1: (SensorSample & { tiltDeg: number }) | null;
+    p2: (SensorSample & { tiltDeg: number }) | null;
+  }>({ p1: null, p2: null });
+  const [motionCfgUi, setMotionCfgUi] = useState<{
+    p1: { axis: "x" | "y"; invert: boolean };
+    p2: { axis: "x" | "y"; invert: boolean };
+  }>({
+    p1: { axis: "x", invert: false },
+    p2: { axis: "x", invert: false },
+  });
+  const customMapRef = useRef<Partial<Record<"p1" | "p2", MotionAxisMap>>>({});
+  const smoothVecRef = useRef<{
+    p1: [number, number, number] | null;
+    p2: [number, number, number] | null;
+  }>({ p1: null, p2: null });
+  const [savedMapsUi, setSavedMapsUi] = useState<{ p1: boolean; p2: boolean }>({
     p1: false,
     p2: false,
   });
-  const shuffleTimerRef = useRef<number[]>([]);
-  const bleRef = useRef<PipoBleManager | null>(null);
+  const [mapWizard, setMapWizard] = useState<{
+    pk: "p1" | "p2";
+    step: "center" | "left" | "right";
+    progress: number;
+  } | null>(null);
+  const [mapNotice, setMapNotice] = useState<string | null>(null);
+  const mapTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const loaded = loadMotionMaps();
+    customMapRef.current = loaded;
+    Promise.resolve().then(() => {
+      setSavedMapsUi({
+        p1: Boolean(loaded.p1),
+        p2: Boolean(loaded.p2),
+      });
+    });
+    return () => {
+      if (mapTimerRef.current !== null) {
+        window.clearInterval(mapTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showMapNotice = useCallback((msg: string) => {
+    setMapNotice(msg);
+    window.setTimeout(() => {
+      setMapNotice((cur) => (cur === msg ? null : cur));
+    }, 2800);
+  }, []);
+
+  const startAutoMap = useCallback(
+    (pk: "p1" | "p2") => {
+      const slot: "PIPO-1" | "PIPO-2" = pk === "p1" ? "PIPO-1" : "PIPO-2";
+      if (!liveSensorRef.current[pk]) {
+        showMapNotice(`${slot} belum mengirim data sensor. Hubungkan dulu!`);
+        return;
+      }
+      if (mapTimerRef.current !== null) {
+        window.clearInterval(mapTimerRef.current);
+        mapTimerRef.current = null;
+      }
+
+      const phases: Array<{ step: "center" | "left" | "right"; ms: number }> = [
+        { step: "center", ms: 1100 },
+        { step: "left", ms: 1500 },
+        { step: "right", ms: 1500 },
+      ];
+      let phaseIdx = 0;
+      let phaseStart = performance.now();
+      const sums: Record<
+        "center" | "left" | "right",
+        { x: number; y: number; z: number; n: number }
+      > = {
+        center: { x: 0, y: 0, z: 0, n: 0 },
+        left: { x: 0, y: 0, z: 0, n: 0 },
+        right: { x: 0, y: 0, z: 0, n: 0 },
+      };
+
+      setMapWizard({ pk, step: "center", progress: 0 });
+      void bleRef.current?.sendCommand(slot, "HAPTIC:ms:60");
+
+      mapTimerRef.current = window.setInterval(() => {
+        const curPhase = phases[phaseIdx];
+        const elapsedMs = performance.now() - phaseStart;
+        const s = liveSensorRef.current[pk];
+        if (s) {
+          const mag = Math.hypot(s.ax, s.ay, s.az);
+          if (mag > 0.25) {
+            // Gunakan arah gravitasi ternormalisasi (skip 250ms awal tiap step agar pemain sempat pindah tangan)
+            if (elapsedMs >= 250) {
+              const bucket = sums[curPhase.step];
+              bucket.x += s.ax / mag;
+              bucket.y += s.ay / mag;
+              bucket.z += s.az / mag;
+              bucket.n += 1;
+            }
+          }
+        }
+
+        const prog = Math.min(1, elapsedMs / curPhase.ms);
+        setMapWizard({ pk, step: curPhase.step, progress: prog });
+
+        if (elapsedMs >= curPhase.ms) {
+          if (phaseIdx < phases.length - 1) {
+            phaseIdx += 1;
+            phaseStart = performance.now();
+            void bleRef.current?.sendCommand(slot, "HAPTIC:ms:80");
+            setMapWizard({ pk, step: phases[phaseIdx].step, progress: 0 });
+          } else {
+            if (mapTimerRef.current !== null) {
+              window.clearInterval(mapTimerRef.current);
+              mapTimerRef.current = null;
+            }
+            setMapWizard(null);
+
+            const avg = (b: { x: number; y: number; z: number; n: number }): [number, number, number] | null => {
+              if (b.n < 2) return null;
+              const ax = b.x / b.n;
+              const ay = b.y / b.n;
+              const az = b.z / b.n;
+              const m = Math.hypot(ax, ay, az) || 1;
+              return [ax / m, ay / m, az / m];
+            };
+
+            const v0 = avg(sums.center);
+            const vL = avg(sums.left);
+            const vR = avg(sums.right);
+            if (!v0 || !vL || !vR) {
+              showMapNotice(`Gagal merekam ${slot}. Pastikan gelang menyala lalu ulangi.`);
+              return;
+            }
+
+            const dx = vR[0] - vL[0];
+            const dy = vR[1] - vL[1];
+            const dz = vR[2] - vL[2];
+            const len = Math.hypot(dx, dy, dz);
+            if (len < 0.16) {
+              showMapNotice(
+                `Gerakan ${slot} kurang miring/jauh. Ulangi dengan memiringkan lebih jelas ke kiri & kanan!`
+              );
+              return;
+            }
+
+            const dir: [number, number, number] = [dx / len, dy / len, dz / len];
+            const spanL =
+              -((vL[0] - v0[0]) * dir[0] +
+                (vL[1] - v0[1]) * dir[1] +
+                (vL[2] - v0[2]) * dir[2]);
+            const spanR =
+              (vR[0] - v0[0]) * dir[0] +
+              (vR[1] - v0[1]) * dir[1] +
+              (vR[2] - v0[2]) * dir[2];
+            const halfSpan = Math.max(
+              0.12,
+              ((Math.max(0.05, spanL) + Math.max(0.05, spanR)) / 2) * 0.85
+            );
+
+            const nextMap: MotionAxisMap = { origin: v0, dir, halfSpan };
+            customMapRef.current = {
+              ...customMapRef.current,
+              [pk]: nextMap,
+            };
+            saveMotionMaps(customMapRef.current);
+            motionConfigRef.current[pk].invert = false;
+            setMotionCfgUi((prev) => ({
+              ...prev,
+              [pk]: { ...prev[pk], invert: false },
+            }));
+            setSavedMapsUi((prev) => ({ ...prev, [pk]: true }));
+            smoothVecRef.current[pk] = v0;
+            handPoseRef.current[pk].yaw = 0;
+            void bleRef.current?.sendCommand(slot, "HAPTIC:ms:180");
+            showMapNotice(`Arah ${slot} tersimpan otomatis!`);
+          }
+        }
+      }, 50);
+    },
+    [showMapNotice]
+  );
+
+  const neutralPoseRef = useRef<{
+    p1: { pitch: number; roll: number };
+    p2: { pitch: number; roll: number };
+  }>({
+    p1: { pitch: 0, roll: 0 },
+    p2: { pitch: 0, roll: 0 },
+  });
+
+  const resetHandPose = useCallback((target?: "p1" | "p2") => {
+    const keys: Array<"p1" | "p2"> = target ? [target] : ["p1", "p2"];
+    for (const pk of keys) {
+      const sample = liveSensorRef.current[pk];
+      const cfg = motionConfigRef.current[pk];
+      let roll = 0;
+      let pitch = 0;
+      if (sample) {
+        const mag = Math.hypot(sample.ax, sample.ay, sample.az);
+        if (mag > 0.25) {
+          const normVec: [number, number, number] = [
+            sample.ax / mag,
+            sample.ay / mag,
+            sample.az / mag,
+          ];
+          smoothVecRef.current[pk] = normVec;
+          // Bila sudah ada mapping arah 3D, reset tengah hanya memindahkan titik nol (origin)
+          if (customMapRef.current[pk]) {
+            customMapRef.current[pk] = {
+              ...customMapRef.current[pk]!,
+              origin: normVec,
+            };
+          }
+        }
+        const horizA = cfg.axis === "x" ? sample.ax : sample.ay;
+        const otherA = cfg.axis === "x" ? sample.ay : sample.ax;
+        roll = Math.atan2(
+          horizA,
+          Math.sqrt(otherA * otherA + sample.az * sample.az) + 0.001
+        );
+        pitch = Math.atan2(
+          sample.ay,
+          Math.sqrt(sample.ax * sample.ax + sample.az * sample.az) + 0.001
+        );
+      }
+      baseTiltRef.current[pk] = { roll, pitch, samples: 0, sumR: 0, sumP: 0 };
+      neutralPoseRef.current[pk] = { pitch, roll };
+      handPoseRef.current[pk] = { pitch, roll, yaw: 0, tiltDeg: 0 };
+      gestureGuardRef.current.lastPacketAt[pk] = 0;
+      gestureGuardRef.current.throwLockUntil[pk] = 0;
+      gestureGuardRef.current.manualOverrideUntil[pk] = 0;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!sensorPanelOpen) return;
+    const id = window.setInterval(() => {
+      const s1 = liveSensorRef.current.p1;
+      const s2 = liveSensorRef.current.p2;
+      setSensorDebug({
+        p1: s1
+          ? {
+              ...s1,
+              tiltDeg: handPoseRef.current.p1.tiltDeg,
+            }
+          : null,
+        p2: s2
+          ? {
+              ...s2,
+              tiltDeg: handPoseRef.current.p2.tiltDeg,
+            }
+          : null,
+      });
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [sensorPanelOpen]);
 
   const createInitialPlayerState = useCallback((): PlayerHudState => {
     return {
@@ -315,11 +741,37 @@ export function PileTrashGameScreen({
   });
 
   useEffect(() => {
+    if (phaseRef.current !== phase) {
+      phaseChangedAtRef.current = Date.now();
+    }
     mutedRef.current = muted;
     phaseRef.current = phase;
     loadingRef.current = loading;
     playerStateRef.current = { p1: p1State, p2: p2State };
-  }, [muted, phase, loading, p1State, p2State]);
+    roundNumberRef.current = roundNumber;
+    onBackRef.current = onBack;
+  }, [muted, phase, loading, p1State, p2State, roundNumber, onBack]);
+
+  useEffect(() => {
+    startBgm("piletrash", { muted: mutedRef.current, volume: 0.16 });
+    return () => {
+      stopBgm();
+    };
+  }, []);
+
+  useEffect(() => {
+    setBgmMuted(muted);
+  }, [muted]);
+
+  useEffect(() => {
+    if (phase === "playing") {
+      setBgmVolume(0.24, 300);
+    } else if (phase === "gameover") {
+      setBgmVolume(0.1, 450);
+    } else {
+      setBgmVolume(0.16, 300);
+    }
+  }, [phase]);
 
   const runtimeRef = useRef<{
     p1: Player3DRuntime | null;
@@ -405,12 +857,23 @@ export function PileTrashGameScreen({
   );
 
   const selectBinForPlayer = useCallback(
-    (playerKey: "p1" | "p2", nextSlot: number) => {
+    (
+      playerKey: "p1" | "p2",
+      nextSlot: number,
+      source: "ble" | "manual" = "manual"
+    ) => {
       if (loadingRef.current || phaseRef.current !== "playing") return;
       const clampedSlot = (nextSlot + BIN_CONFIGS.length) % BIN_CONFIGS.length;
       const rt = runtimeRef.current[playerKey];
       const binOrder = playerStateRef.current[playerKey].binOrder;
       const targetBinIdx = binOrder[clampedSlot] ?? clampedSlot;
+
+      if (source === "manual") {
+        // Sinkronkan posisi visual tangan ke tong yang dipilih manual tanpa mengganggu baseline gravitasi
+        const targetHandX = BIN_HAND_X[clampedSlot] ?? 0;
+        handPoseRef.current[playerKey].yaw = targetHandX / HAND_YAW_TO_X;
+        gestureGuardRef.current.manualOverrideUntil[playerKey] = Date.now() + 650;
+      }
 
       if (rt) {
         rt.bins.forEach((bin, idx) => {
@@ -422,7 +885,7 @@ export function PileTrashGameScreen({
         });
       }
 
-      playTone("select", mutedRef.current);
+      playSfx("ui_select", mutedRef.current, 0.45);
 
       const setter = playerKey === "p1" ? setP1State : setP2State;
       setter((prev) => ({ ...prev, selectedBin: clampedSlot }));
@@ -430,13 +893,18 @@ export function PileTrashGameScreen({
     [playBinAnim]
   );
 
+  const selectBinForPlayerRef = useRef(selectBinForPlayer);
+  useEffect(() => {
+    selectBinForPlayerRef.current = selectBinForPlayer;
+  }, [selectBinForPlayer]);
+
   const throwTrashForPlayer = useCallback(
     (playerKey: "p1" | "p2", explicitSlotIdx?: number) => {
       if (loadingRef.current || phaseRef.current !== "playing") return;
       const rt = runtimeRef.current[playerKey];
       const curState = playerStateRef.current[playerKey];
       const item = curState.currentItem;
-      if (!rt || !item) return;
+      if (!rt || !item || curState.timeLeft <= 0 || curState.trashQueue.length === 0) return;
 
       const targetSlot =
         explicitSlotIdx !== undefined ? explicitSlotIdx : curState.selectedBin;
@@ -454,17 +922,13 @@ export function PileTrashGameScreen({
 
       const isCorrect = item.category === targetBin.config.category;
       const remainingQueue = curState.trashQueue.slice(1);
-      const nextItem = remainingQueue[0] ?? pickRandomItem(item.name);
-      const nextQueue =
-        remainingQueue.length > 0
-          ? remainingQueue
-          : nextItem
-          ? [nextItem]
-          : [];
+      const finishedQuota = remainingQueue.length === 0;
+      const nextItem = remainingQueue[0] ?? null;
+      const nextQueue = remainingQueue;
 
       rt.hand.play("right_release", 0.08);
       rt.hand.throwAnim = 1.0;
-      playTone("swoosh", mutedRef.current);
+      playSfx("trash_throw", mutedRef.current, 0.72);
 
       const startWorld = new THREE.Vector3();
       rt.heldSlot.getWorldPosition(startWorld);
@@ -502,26 +966,50 @@ export function PileTrashGameScreen({
       setter((prev) => {
         const nextCombo = isCorrect ? prev.combo + 1 : 0;
         const gained = isCorrect ? 10 + Math.min(nextCombo - 1, 5) * 2 : 0;
+        const finishBonus = finishedQuota ? 25 : 0;
         return {
           ...prev,
           selectedBin: targetSlot,
-          score: isCorrect ? prev.score + gained : Math.max(0, prev.score - 3),
+          score: isCorrect
+            ? prev.score + gained + finishBonus
+            : Math.max(0, prev.score - 3) + finishBonus,
           correct: isCorrect ? prev.correct + 1 : prev.correct,
           wrong: isCorrect ? prev.wrong : prev.wrong + 1,
           combo: nextCombo,
           trashQueue: nextQueue,
           currentItem: nextItem,
           feedback: {
-            text: isCorrect
+            text: finishedQuota
+              ? `Selesai! Bonus +25 poin!`
+              : isCorrect
               ? `+${gained} Tepat! (${targetBin.config.label})`
               : `Salah! Seharusnya ${item.category}`,
-            ok: isCorrect,
-            key: Date.now() + Math.random(),
+            ok: finishedQuota || isCorrect,
+            key: nextUniqueKey("fb"),
           },
         };
       });
 
-      playTone(isCorrect ? "correct" : "wrong", mutedRef.current);
+      if (finishedQuota) {
+        const otherKey: "p1" | "p2" = playerKey === "p1" ? "p2" : "p1";
+        const otherState = playerStateRef.current[otherKey];
+        if (otherState.trashQueue.length === 0 || otherState.timeLeft <= 0) {
+          const selfBonus = 25;
+          const selfScore =
+            (isCorrect
+              ? curState.score + 10 + Math.min(curState.combo, 5) * 2
+              : Math.max(0, curState.score - 3)) + selfBonus;
+          setPhase("gameover");
+          playSfx("victory", mutedRef.current, 0.78);
+          if (selfScore > otherState.score) {
+            setWins((w) => ({ ...w, [playerKey]: w[playerKey] + 1 }));
+          } else if (otherState.score > selfScore) {
+            setWins((w) => ({ ...w, [otherKey]: w[otherKey] + 1 }));
+          }
+        }
+      }
+
+      playSfx(isCorrect ? "trash_correct" : "trash_wrong", mutedRef.current, 0.8);
 
       setTimeout(() => {
         if (phaseRef.current === "playing") {
@@ -529,12 +1017,12 @@ export function PileTrashGameScreen({
         }
       }, 160);
     },
-    [attachHeldTrash, pickRandomItem, playBinAnim]
+    [attachHeldTrash, nextUniqueKey, playBinAnim]
   );
 
   const toggleSelectedCard = useCallback((playerKey: "p1" | "p2") => {
     if (loadingRef.current || phaseRef.current !== "playing") return;
-    playTone("select", mutedRef.current);
+    playSfx("ui_select", mutedRef.current, 0.55);
     const setter = playerKey === "p1" ? setP1State : setP2State;
     setter((prev) => ({
       ...prev,
@@ -645,7 +1133,47 @@ export function PileTrashGameScreen({
         "HAPTIC:ms:140"
       );
 
-      playTone("confirm", mutedRef.current);
+      const cardSfx =
+        card.id === "fast-up"
+          ? "card_fast_up"
+          : card.id === "slow-motion"
+          ? "card_slow_mo"
+          : card.id === "add-trash"
+          ? "card_add_trash"
+          : "card_swap_bins";
+      playSfx(cardSfx, mutedRef.current, 0.85);
+
+      const isAttack = card.id !== "slow-motion";
+      const targetKey: "p1" | "p2" = isAttack ? opponentKey : playerKey;
+      const showcaseId = uidCounterRef.current + 1;
+      uidCounterRef.current = showcaseId;
+      setCardShowcase({
+        card,
+        actorName: playerKey === "p1" ? p1Name : p2Name,
+        actorKey: playerKey,
+        targetKey,
+        isAttack,
+        id: showcaseId,
+      });
+      window.setTimeout(() => {
+        setCardShowcase((cur) => (cur?.id === showcaseId ? null : cur));
+      }, 1250);
+
+      if (isAttack) {
+        bleRef.current?.sendCommand(
+          opponentKey === "p1" ? "PIPO-1" : "PIPO-2",
+          "HAPTIC:ms:220"
+        );
+        setOpponentHitFx({
+          targetKey: opponentKey,
+          color: card.accent,
+          label: card.title,
+          id: showcaseId,
+        });
+        window.setTimeout(() => {
+          setOpponentHitFx((cur) => (cur?.id === showcaseId ? null : cur));
+        }, 1250);
+      }
 
       if (card.id === "fast-up") {
         spawnCard3DEffect(opponentKey, "fast-up");
@@ -655,7 +1183,7 @@ export function PileTrashGameScreen({
           feedback: {
             text: "Waktu dipercepat 2x (5 detik)!",
             ok: false,
-            key: Date.now() + Math.random(),
+            key: nextUniqueKey("fb"),
           },
         }));
       } else if (card.id === "slow-motion") {
@@ -666,7 +1194,7 @@ export function PileTrashGameScreen({
           feedback: {
             text: "Slow Motion aktif (3 detik)!",
             ok: true,
-            key: Date.now() + Math.random(),
+            key: nextUniqueKey("fb"),
           },
         }));
       } else if (card.id === "add-trash") {
@@ -679,13 +1207,17 @@ export function PileTrashGameScreen({
         setOpp((prev) => ({
           ...prev,
           trashQueue: [...prev.trashQueue, ...extras],
+          currentItem: prev.currentItem ?? extras[0] ?? null,
           extraTrashAlert: prev.extraTrashAlert + extras.length,
           feedback: {
             text: "+2 Sampah ekstra masuk antrean!",
             ok: false,
-            key: Date.now() + Math.random(),
+            key: nextUniqueKey("fb"),
           },
         }));
+        if (!playerStateRef.current[opponentKey].currentItem && extras[0]) {
+          attachHeldTrash(opponentKey, extras[0]);
+        }
       } else if (card.id === "swap-bins") {
         spawnCard3DEffect(opponentKey, "swap-bins");
         setOpp((prev) => {
@@ -704,40 +1236,52 @@ export function PileTrashGameScreen({
             feedback: {
               text: "Posisi tong sampah ditukar!",
               ok: false,
-              key: Date.now() + Math.random(),
+              key: nextUniqueKey("fb"),
             },
           };
         });
       }
     },
-    [pickRandomItem, spawnCard3DEffect]
+    [attachHeldTrash, nextUniqueKey, p1Name, p2Name, pickRandomItem, spawnCard3DEffect]
   );
 
   const startShuffleSequence = useCallback(() => {
     shuffleTimerRef.current.forEach((id) => window.clearTimeout(id));
     shuffleTimerRef.current = [];
     setPhase("shuffling");
+    playSfx("card_shuffle", mutedRef.current, 0.75);
 
     const t1 = window.setTimeout(() => {
-      playTone("select", mutedRef.current);
+      playSfx("card_shuffle", mutedRef.current, 0.65);
       setPhase("dealing");
     }, 1150);
 
     const t2 = window.setTimeout(() => {
-      playTone("confirm", mutedRef.current);
-      setPhase("playing");
+      playSfx("ui_select", mutedRef.current, 0.55);
+      resetHandPose();
+      setCenterCountdown(3);
+      setPhase("centering");
     }, 2250);
 
     shuffleTimerRef.current = [t1, t2];
-  }, []);
+  }, [resetHandPose]);
 
   const setupNewRound = useCallback(
     (nextRoundNum: number, showGuideFirst = false) => {
       shuffleTimerRef.current.forEach((id) => window.clearTimeout(id));
       shuffleTimerRef.current = [];
 
-      const q1 = dealThreeCategoryTrash();
-      const q2 = dealThreeCategoryTrash();
+      const buildQuotaQueue = () => {
+        const list = dealThreeCategoryTrash();
+        while (list.length < INITIAL_TRASH_QUOTA) {
+          const next = pickRandomItem(list[list.length - 1]?.name);
+          if (!next) break;
+          list.push(next);
+        }
+        return list;
+      };
+      const q1 = buildQuotaQueue();
+      const q2 = buildQuotaQueue();
       const c1 = dealTwoUseCards("p1");
       const c2 = dealTwoUseCards("p2");
 
@@ -798,10 +1342,16 @@ export function PileTrashGameScreen({
       attachHeldTrash,
       dealThreeCategoryTrash,
       dealTwoUseCards,
+      pickRandomItem,
       playBinAnim,
       startShuffleSequence,
     ]
   );
+
+  useEffect(() => {
+    startShuffleRef.current = startShuffleSequence;
+    setupNewRoundRef.current = setupNewRound;
+  }, [startShuffleSequence, setupNewRound]);
 
   useEffect(() => {
     return () => {
@@ -812,93 +1362,338 @@ export function PileTrashGameScreen({
   // Connect to PiPo IoT calibration & Web Bluetooth sensor stream (1x tap = use card, 2x tap = select card, swing/tilt = bin & throw)
   useEffect(() => {
     const threshold = calibrationData?.threshold ?? 1.8;
-    const prevTouch: Record<"p1" | "p2", boolean> = { p1: false, p2: false };
     const singleTapTimer: Record<"p1" | "p2", number | null> = {
       p1: null,
       p2: null,
     };
-    const lastTapAt: Record<"p1" | "p2", number> = { p1: 0, p2: 0 };
-    const lastThrowAt: Record<"p1" | "p2", number> = { p1: 0, p2: 0 };
-    const lastTiltAt: Record<"p1" | "p2", number> = { p1: 0, p2: 0 };
 
     const handleSensorSample = (playerKey: "p1" | "p2", sample: SensorSample) => {
-      if (loadingRef.current || phaseRef.current !== "playing") return;
       const now = Date.now();
+      const perfNow = performance.now();
+      const guard = gestureGuardRef.current;
 
-      // 1) TTP223 Touch sensor: 1x tap = pakai kartu terpilih, 2x tap (<320ms) = pilih/ganti kartu
-      if (sample.touch && !prevTouch[playerKey]) {
+      // Hitung dt asli per paket BLE dengan rentang lebar (4-80ms) agar burst/jeda paket tidak memotong sudut sapuan
+      const prevTs = guard.lastPacketAt[playerKey];
+      const dt =
+        prevTs > 0
+          ? THREE.MathUtils.clamp((perfNow - prevTs) / 1000, 0.004, 0.08)
+          : 0.015;
+      guard.lastPacketAt[playerKey] = perfNow;
+
+      // Pelajari drift gyro kecil otomatis saat tangan benar-benar diam (mencegah bias satu arah)
+      const totalAccel = Math.sqrt(
+        sample.ax * sample.ax + sample.ay * sample.ay + sample.az * sample.az
+      );
+      const dynamicAccel = Math.abs(totalAccel - 1.0);
+      const bias = gyroBiasRef.current[playerKey];
+      if (
+        dynamicAccel < 0.12 &&
+        Math.abs(sample.gx) < 10 &&
+        Math.abs(sample.gy) < 10 &&
+        Math.abs(sample.gz) < 10
+      ) {
+        bias.gx += (sample.gx - bias.gx) * 0.04;
+        bias.gy += (sample.gy - bias.gy) * 0.04;
+        bias.gz += (sample.gz - bias.gz) * 0.04;
+      }
+
+      if (loadingRef.current) {
+        guard.prevTouch[playerKey] = sample.touch;
+        return;
+      }
+
+      const curPhase = phaseRef.current;
+
+      // Full motion control di layar Guide & Game Over (selain fase bermain)
+      if (curPhase === "guide" || curPhase === "gameover") {
+        const touchEdge = sample.touch && !guard.prevTouch[playerKey];
+        guard.prevTouch[playerKey] = sample.touch;
+        if (now - phaseChangedAtRef.current < 550) return;
+
+        if (touchEdge) {
+          if (
+            now - guard.lastTapAt[playerKey] < 380 &&
+            singleTapTimer[playerKey] !== null
+          ) {
+            window.clearTimeout(singleTapTimer[playerKey]!);
+            singleTapTimer[playerKey] = null;
+            guard.lastTapAt[playerKey] = 0;
+            const slot: "PIPO-1" | "PIPO-2" =
+              playerKey === "p1" ? "PIPO-1" : "PIPO-2";
+            void bleRef.current?.sendCommand(slot, "HAPTIC:ms:140");
+            playSfx("ui_confirm", mutedRef.current, 0.7);
+            if (curPhase === "guide") {
+              startShuffleRef.current();
+            } else {
+              onBackRef.current();
+            }
+          } else {
+            guard.lastTapAt[playerKey] = now;
+            singleTapTimer[playerKey] = window.setTimeout(() => {
+              singleTapTimer[playerKey] = null;
+              if (phaseRef.current === "gameover") {
+                const slot: "PIPO-1" | "PIPO-2" =
+                  playerKey === "p1" ? "PIPO-1" : "PIPO-2";
+                void bleRef.current?.sendCommand(slot, "HAPTIC:ms:120");
+                playSfx("ui_confirm", mutedRef.current, 0.7);
+                setupNewRoundRef.current(roundNumberRef.current + 1, false);
+              }
+            }, 400);
+          }
+        }
+        return;
+      }
+
+      if (curPhase !== "playing") {
+        // Selama hitung mundur 3 detik "centering", rata-ratakan sudut istirahat alami pemain (menghilangkan offset ~-0.32g)
+        if (curPhase === "centering" && dynamicAccel < 0.3) {
+          const cfg = motionConfigRef.current[playerKey];
+          const horizA = cfg.axis === "x" ? sample.ax : sample.ay;
+          const otherA = cfg.axis === "x" ? sample.ay : sample.ax;
+          const r = Math.atan2(
+            horizA,
+            Math.sqrt(otherA * otherA + sample.az * sample.az) + 0.001
+          );
+          const p = Math.atan2(
+            sample.ay,
+            Math.sqrt(sample.ax * sample.ax + sample.az * sample.az) + 0.001
+          );
+          const bt = baseTiltRef.current[playerKey];
+          bt.sumR += r;
+          bt.sumP += p;
+          bt.samples += 1;
+          bt.roll = bt.sumR / bt.samples;
+          bt.pitch = bt.sumP / bt.samples;
+          neutralPoseRef.current[playerKey] = { pitch: bt.pitch, roll: bt.roll };
+          handPoseRef.current[playerKey] = {
+            pitch: bt.pitch,
+            roll: bt.roll,
+            yaw: 0,
+            tiltDeg: 0,
+          };
+        }
+        guard.prevTouch[playerKey] = sample.touch;
+        return;
+      }
+
+      // 1) TTP223 Touch sensor: 1x tap = pakai kartu terpilih, 2x tap (<340ms) = pilih/ganti kartu
+      if (sample.touch && !guard.prevTouch[playerKey]) {
         if (
-          now - lastTapAt[playerKey] < 320 &&
+          now - guard.lastTapAt[playerKey] < 340 &&
           singleTapTimer[playerKey] !== null
         ) {
           window.clearTimeout(singleTapTimer[playerKey]!);
           singleTapTimer[playerKey] = null;
-          lastTapAt[playerKey] = 0;
+          guard.lastTapAt[playerKey] = 0;
           toggleSelectedCard(playerKey);
         } else {
-          lastTapAt[playerKey] = now;
+          guard.lastTapAt[playerKey] = now;
           singleTapTimer[playerKey] = window.setTimeout(() => {
             singleTapTimer[playerKey] = null;
             activateUseCard(playerKey);
-          }, 330);
+          }, 350);
         }
       }
-      prevTouch[playerKey] = sample.touch;
+      guard.prevTouch[playerKey] = sample.touch;
 
-      // 2) MPU6050 Tilt left/right -> pilih tong sampah
-      if (now - lastTiltAt[playerKey] > 320) {
-        if (sample.ax > 0.45 || sample.gy > 48) {
-          lastTiltAt[playerKey] = now;
-          selectBinForPlayer(
-            playerKey,
-            playerStateRef.current[playerKey].selectedBin + 1
-          );
-        } else if (sample.ax < -0.45 || sample.gy < -48) {
-          lastTiltAt[playerKey] = now;
-          selectBinForPlayer(
-            playerKey,
-            playerStateRef.current[playerKey].selectedBin - 1
-          );
-        }
+      // 2) Lempar sampah hanya dengan ayunan lempar nyata ke depan (menolak miring/geser kiri-kanan)
+      const corrGx = sample.gx - bias.gx;
+      const corrGy = sample.gy - bias.gy;
+
+      if (dynamicAccel < 0.32 && Math.abs(corrGx) < 65) {
+        guard.throwArmed[playerKey] = true;
       }
 
-      // 3) MPU6050 Throw swing using calibrated threshold
-      const mag = Math.sqrt(
-        sample.ax * sample.ax +
-          sample.ay * sample.ay +
-          (sample.az - 1) * (sample.az - 1)
-      );
-      if (mag > threshold && now - lastThrowAt[playerKey] > 420) {
-        lastThrowAt[playerKey] = now;
+      const isLateralTiltOnly = Math.abs(sample.ax) > Math.abs(sample.ay) + 0.9;
+      const throwThreshold = Math.max(1.45, Math.min(threshold, 2.3));
+      const isThrowSwing =
+        !isLateralTiltOnly &&
+        (dynamicAccel > throwThreshold ||
+          (Math.abs(corrGx) > 210 && dynamicAccel > 0.85));
+
+      if (
+        guard.throwArmed[playerKey] &&
+        isThrowSwing &&
+        now - guard.lastThrowAt[playerKey] > 900
+      ) {
+        guard.lastThrowAt[playerKey] = now;
+        guard.throwArmed[playerKey] = false;
+        guard.throwLockUntil[playerKey] = now + 260;
         throwTrashForPlayer(playerKey);
+      }
+
+      // 3) 3D Auto-Mapped Gravity Projection (bila sudah Atur Arah) atau fallback tilt absolut
+      const cfg = motionConfigRef.current[playerKey];
+      const pose = handPoseRef.current[playerKey];
+      const customMap = customMapRef.current[playerKey];
+
+      if (customMap && totalAccel > 0.25) {
+        const nx = sample.ax / totalAccel;
+        const ny = sample.ay / totalAccel;
+        const nz = sample.az / totalAccel;
+        const vecAlpha = dynamicAccel < 0.55 ? 0.35 : 0.08;
+        const prevV = smoothVecRef.current[playerKey];
+        const sv: [number, number, number] = prevV
+          ? [
+              prevV[0] + (nx - prevV[0]) * vecAlpha,
+              prevV[1] + (ny - prevV[1]) * vecAlpha,
+              prevV[2] + (nz - prevV[2]) * vecAlpha,
+            ]
+          : [nx, ny, nz];
+        smoothVecRef.current[playerKey] = sv;
+
+        const proj =
+          (sv[0] - customMap.origin[0]) * customMap.dir[0] +
+          (sv[1] - customMap.origin[1]) * customMap.dir[1] +
+          (sv[2] - customMap.origin[2]) * customMap.dir[2];
+        const rawNorm =
+          (cfg.invert ? -proj : proj) / (customMap.halfSpan * 0.72);
+        const clampedNorm = Math.abs(rawNorm) < 0.06 ? 0 : THREE.MathUtils.clamp(rawNorm, -1, 1);
+        pose.tiltDeg = clampedNorm * 100;
+
+        if (now >= guard.manualOverrideUntil[playerKey]) {
+          const targetX = clampedNorm * HAND_MAX_X;
+          pose.yaw = THREE.MathUtils.lerp(
+            pose.yaw,
+            targetX,
+            dynamicAccel < 0.55 ? 0.45 : 0.1
+          );
+          if (now >= guard.throwLockUntil[playerKey]) {
+            const curBin = playerStateRef.current[playerKey].selectedBin;
+            const targetBin = resolveBinWithHysteresis(pose.yaw, curBin);
+            if (targetBin !== curBin) {
+              selectBinForPlayerRef.current(playerKey, targetBin, "ble");
+            }
+          }
+        }
+      } else {
+        const dz = (v: number) => (Math.abs(v) < 2.2 ? 0 : v);
+        const gxRad = THREE.MathUtils.degToRad(dz(corrGx));
+        const gyRad = THREE.MathUtils.degToRad(dz(corrGy));
+
+        const horizA = cfg.axis === "x" ? sample.ax : sample.ay;
+        const otherA = cfg.axis === "x" ? sample.ay : sample.ax;
+        const rawTilt = Math.atan2(
+          horizA,
+          Math.sqrt(otherA * otherA + sample.az * sample.az) + 0.001
+        );
+        const rawPitch = Math.atan2(
+          sample.ay,
+          Math.sqrt(sample.ax * sample.ax + sample.az * sample.az) + 0.001
+        );
+
+        const gravTrust = dynamicAccel < 0.55 ? 0.22 : 0.06;
+        const gyroTrust = 1.0 - gravTrust;
+        const bt = baseTiltRef.current[playerKey];
+
+        pose.roll = THREE.MathUtils.clamp(
+          gyroTrust * (pose.roll + (cfg.axis === "x" ? gyRad : gxRad) * dt * 0.35) +
+            gravTrust * rawTilt,
+          -1.15,
+          1.15
+        );
+        pose.pitch = THREE.MathUtils.clamp(
+          gyroTrust * (pose.pitch + gxRad * dt * 0.35) + gravTrust * rawPitch,
+          -1.0,
+          1.0
+        );
+
+        const relRoll = pose.roll - bt.roll;
+        const signedTilt = cfg.invert ? relRoll : -relRoll;
+        pose.tiltDeg = THREE.MathUtils.radToDeg(signedTilt);
+
+        if (now >= guard.manualOverrideUntil[playerKey]) {
+          const norm = Math.abs(signedTilt) < 0.044 ? 0 : signedTilt / TILT_FULL_SCALE_RAD;
+          const targetX = THREE.MathUtils.clamp(
+            norm * HAND_MAX_X,
+            -HAND_MAX_X,
+            HAND_MAX_X
+          );
+          const filterAlpha = dynamicAccel < 0.55 ? 0.42 : 0.1;
+          pose.yaw = THREE.MathUtils.lerp(pose.yaw, targetX, filterAlpha);
+
+          if (now >= guard.throwLockUntil[playerKey]) {
+            const curBin = playerStateRef.current[playerKey].selectedBin;
+            const targetBin = resolveBinWithHysteresis(pose.yaw, curBin);
+            if (targetBin !== curBin) {
+              selectBinForPlayerRef.current(playerKey, targetBin, "ble");
+            }
+          }
+        }
       }
     };
 
-    const manager = new PipoBleManager({
-      onData: (slot, sample) => {
-        const pk: "p1" | "p2" = slot === "PIPO-1" ? "p1" : "p2";
-        setBleConnected((prev) => (prev[pk] ? prev : { ...prev, [pk]: true }));
-        handleSensorSample(pk, sample);
-      },
-      onDisconnect: (slot) => {
-        const pk: "p1" | "p2" = slot === "PIPO-1" ? "p1" : "p2";
-        setBleConnected((prev) => ({ ...prev, [pk]: false }));
-      },
-    });
+    const manager = getSharedPipoBle();
     bleRef.current = manager;
+
+    const unsubData = manager.subscribeData((slot, sample) => {
+      const pk: "p1" | "p2" = slot === "PIPO-1" ? "p1" : "p2";
+      liveSensorRef.current[pk] = sample;
+      setBleConnected((prev) => (prev[pk] ? prev : { ...prev, [pk]: true }));
+      handleSensorSample(pk, sample);
+    });
+
+    const unsubEvent = manager.subscribeEvent((slot, evt) => {
+      if (evt === "CAL_DONE") {
+        const pk: "p1" | "p2" = slot === "PIPO-1" ? "p1" : "p2";
+        resetHandPose(pk);
+      }
+    });
+
+    const unsubConn = manager.subscribeConnection((conn) => {
+      if (!conn.leftConnected) {
+        liveSensorRef.current.p1 = null;
+        gestureGuardRef.current.lastPacketAt.p1 = 0;
+      }
+      if (!conn.rightConnected) {
+        liveSensorRef.current.p2 = null;
+        gestureGuardRef.current.lastPacketAt.p2 = 0;
+      }
+      setBleConnected({
+        p1: conn.leftConnected,
+        p2: conn.rightConnected,
+      });
+    });
 
     return () => {
       if (singleTapTimer.p1 !== null) window.clearTimeout(singleTapTimer.p1);
       if (singleTapTimer.p2 !== null) window.clearTimeout(singleTapTimer.p2);
-      manager.disconnectAll();
+      unsubData();
+      unsubEvent();
+      unsubConn();
     };
   }, [
     activateUseCard,
     calibrationData,
-    selectBinForPlayer,
+    resetHandPose,
     throwTrashForPlayer,
     toggleSelectedCard,
   ]);
+
+  // 3-second pre-game hand-centering countdown before round starts
+  useEffect(() => {
+    if (phase !== "centering") return;
+    const id = window.setTimeout(() => {
+      if (centerCountdown <= 1) {
+        (["p1", "p2"] as const).forEach((pk) => {
+          if (baseTiltRef.current[pk].samples < 5) {
+            resetHandPose(pk);
+          } else {
+            handPoseRef.current[pk].yaw = 0;
+            gestureGuardRef.current.throwLockUntil[pk] = 0;
+            gestureGuardRef.current.manualOverrideUntil[pk] = 0;
+          }
+        });
+        playSfx("countdown_go", mutedRef.current, 0.85);
+        void bleRef.current?.sendCommandAll("HAPTIC:ms:140");
+        setPhase("playing");
+        return;
+      }
+      playSfx("countdown_tick", mutedRef.current, 0.72);
+      setCenterCountdown((c) => c - 1);
+    }, 1000);
+    return () => window.clearTimeout(id);
+  }, [phase, centerCountdown, resetHandPose]);
 
   // Per-player independent countdown timer (supports Fast Up 2x & Slow Motion 0.5x)
   useEffect(() => {
@@ -906,7 +1701,7 @@ export function PileTrashGameScreen({
     const TICK_MS = 250;
     const id = window.setInterval(() => {
       const tickPlayer = (prev: PlayerHudState): PlayerHudState => {
-        if (prev.timeLeft <= 0) return prev;
+        if (prev.timeLeft <= 0 || prev.trashQueue.length === 0) return prev;
         let speed = 1.0;
         if (prev.fastUpRemaining > 0) speed *= 2.0;
         if (prev.slowMoRemaining > 0) speed *= 0.5;
@@ -924,9 +1719,11 @@ export function PileTrashGameScreen({
       setP1State(nextP1);
       setP2State(nextP2);
 
-      if (nextP1.timeLeft <= 0 && nextP2.timeLeft <= 0) {
+      const p1Done = nextP1.timeLeft <= 0 || nextP1.trashQueue.length === 0;
+      const p2Done = nextP2.timeLeft <= 0 || nextP2.trashQueue.length === 0;
+      if (p1Done && p2Done) {
         setPhase("gameover");
-        playTone("finish", mutedRef.current);
+        playSfx("victory", mutedRef.current, 0.78);
         if (nextP1.score > nextP2.score) {
           setWins((w) => ({ ...w, p1: w.p1 + 1 }));
         } else if (nextP2.score > nextP1.score) {
@@ -947,7 +1744,9 @@ export function PileTrashGameScreen({
       if (loadingRef.current || phaseRef.current !== "playing") return;
 
       const k = e.key.toLowerCase();
-      if (k === "a") {
+      if (k === "c") {
+        resetHandPose();
+      } else if (k === "a") {
         selectBinForPlayer("p1", playerStateRef.current.p1.selectedBin - 1);
       } else if (k === "d") {
         selectBinForPlayer("p1", playerStateRef.current.p1.selectedBin + 1);
@@ -977,7 +1776,7 @@ export function PileTrashGameScreen({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activateUseCard, onBack, selectBinForPlayer, throwTrashForPlayer]);
+  }, [activateUseCard, onBack, resetHandPose, selectBinForPlayer, throwTrashForPlayer]);
 
   // Dual-viewport Three.js renderer: kiri = classroom + bins + hand P1, kanan = classroom + bins + hand P2
   useEffect(() => {
@@ -1009,17 +1808,19 @@ export function PileTrashGameScreen({
       const manifest = (await manifestRes.json()) as TrashManifest;
       manifestRef.current = manifest.items;
 
-      const [classroomGltf, binGltfs, handGltf, ...trashGltfs] = await Promise.all([
-        loader.loadAsync("/assets/class/classroom.glb"),
-        Promise.all(BIN_CONFIGS.map((cfg) => loader.loadAsync(cfg.glbUrl))),
-        loader.loadAsync("/pipocharandhand/hand_right.glb"),
-        ...manifest.items.map((item) =>
-          loader.loadAsync(`/assets/trash/${item.file}`).then((gltf) => ({
-            file: item.file,
-            gltf,
-          }))
-        ),
-      ]);
+      const [classroomGltf, binGltfs, handLeftGltf, handRightGltf, ...trashGltfs] =
+        await Promise.all([
+          loader.loadAsync("/assets/class/classroom.glb"),
+          Promise.all(BIN_CONFIGS.map((cfg) => loader.loadAsync(cfg.glbUrl))),
+          loader.loadAsync("/pipocharandhand/hand_left.glb"),
+          loader.loadAsync("/pipocharandhand/hand_right.glb"),
+          ...manifest.items.map((item) =>
+            loader.loadAsync(`/assets/trash/${item.file}`).then((gltf) => ({
+              file: item.file,
+              gltf,
+            }))
+          ),
+        ]);
 
       if (disposed) return;
 
@@ -1079,7 +1880,7 @@ export function PileTrashGameScreen({
       for (const entry of trashGltfs) {
         const root = entry.gltf.scene;
         applyChibiStyle(root, { outlineThickness: 0.0045 });
-        normalizeAndScale(root, 0.42);
+        normalizeAndScale(root, 0.32);
         trashTemplateCache.current.set(entry.file, root);
       }
 
@@ -1109,7 +1910,7 @@ export function PileTrashGameScreen({
           const sourceGltf = binGltfs[idx];
           const clonedScene = SkeletonUtils.clone(sourceGltf.scene);
           applyChibiStyle(clonedScene, { outlineThickness: 0.0042 });
-          normalizeAndScale(clonedScene, 0.86);
+          normalizeAndScale(clonedScene, 0.78);
 
           const group = new THREE.Group();
           group.position.set(cfg.xOffset, baseBinY + cfg.yOffset, binZ);
@@ -1140,8 +1941,9 @@ export function PileTrashGameScreen({
           };
         });
 
-        // Build 3D Chibi Hand anchored at bottom center of camera view
-        const handRoot = SkeletonUtils.clone(handGltf.scene);
+        // Build 3D Chibi Hand: P1 (PIPO-1) uses left hand, P2 (PIPO-2) uses right hand
+        const activeHandGltf = side === "p1" ? handLeftGltf : handRightGltf;
+        const handRoot = SkeletonUtils.clone(activeHandGltf.scene);
         applyChibiStyle(handRoot, { outlineThickness: 0.008 });
         normalizeAndScale(handRoot, 0.95);
 
@@ -1155,17 +1957,17 @@ export function PileTrashGameScreen({
         orientGroup.add(rollGroup);
 
         const pivot = new THREE.Group();
-        pivot.position.set(side === "p1" ? -0.08 : 0.08, 0.56, 1.55);
+        pivot.position.set(side === "p1" ? -0.06 : 0.06, 0.68, 1.55);
         pivot.add(orientGroup);
         scene.add(pivot);
 
         const heldSlot = new THREE.Group();
-        heldSlot.position.set(0, 0.4, -0.24);
+        heldSlot.position.set(0, 0.34, -0.18);
         pivot.add(heldSlot);
 
         const handMixer = new THREE.AnimationMixer(handRoot);
         const handActions: Record<string, THREE.AnimationAction> = {};
-        for (const clip of handGltf.animations) {
+        for (const clip of activeHandGltf.animations) {
           const action = handMixer.clipAction(clip);
           action.setLoop(THREE.LoopOnce, 1);
           action.clampWhenFinished = true;
@@ -1173,7 +1975,9 @@ export function PileTrashGameScreen({
         }
 
         const playHand = (name: string, fade = 0.14) => {
-          const next = handActions[name];
+          const resolvedName =
+            side === "p1" ? name.replace(/^right_/, "left_") : name;
+          const next = handActions[resolvedName] ?? handActions[name];
           if (!next) return;
           Object.values(handActions).forEach((a) => {
             if (a !== next && a.isRunning()) a.fadeOut(fade);
@@ -1181,7 +1985,7 @@ export function PileTrashGameScreen({
           next.reset().fadeIn(fade).play();
         };
 
-        playHand("right_grab", 0.01);
+        playHand(side === "p1" ? "left_grab" : "right_grab", 0.01);
 
         return {
           scene,
@@ -1234,17 +2038,20 @@ export function PileTrashGameScreen({
     });
     resizeObserver.observe(container);
 
-    const clock = new THREE.Clock();
+    let lastFrameMs = performance.now();
     let elapsed = 0;
 
     const animate = () => {
       if (disposed) return;
       rafId = requestAnimationFrame(animate);
 
-      const dt = Math.min(clock.getDelta(), 0.05);
+      const nowMs = performance.now();
+      const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.05);
+      lastFrameMs = nowMs;
       elapsed += dt;
 
       const updatePlayerRuntime = (
+        playerKey: "p1" | "p2",
         rt: Player3DRuntime | null,
         hudState: PlayerHudState,
         phaseOffset: number
@@ -1282,35 +2089,94 @@ export function PileTrashGameScreen({
         });
 
         rt.hand.mixer.update(dt);
-        const selectedBin = rt.bins[selectedBinIdx];
-        if (selectedBin) {
-          const targetHandX = selectedBin.group.position.x * 0.36;
+        const liveSample = liveSensorRef.current[playerKey];
+        const smoothAlpha = 1 - Math.exp(-dt * 32);
+        if (liveSample) {
+          // Pose sudah diintegrasikan akurat per paket BLE di subscribeData;
+          // loop render cukup melakukan smoothing frame-rate independent ke objek tangan 3D.
+          const isPlaying = phaseRef.current === "playing";
+          const pose = handPoseRef.current[playerKey];
+          const base = neutralPoseRef.current[playerKey];
+          const relPitch = isPlaying
+            ? THREE.MathUtils.clamp(pose.pitch - base.pitch, -0.7, 0.7)
+            : 0;
+          const smoothX = isPlaying
+            ? THREE.MathUtils.clamp(pose.yaw, -HAND_MAX_X, HAND_MAX_X)
+            : 0;
+          const smoothY = isPlaying
+            ? THREE.MathUtils.clamp(0.68 + relPitch * 0.22, 0.54, 0.92)
+            : 0.66 + Math.sin(elapsed * 2.4 + phaseOffset) * 0.025;
+
           rt.hand.pivot.position.x = THREE.MathUtils.lerp(
             rt.hand.pivot.position.x,
-            targetHandX,
-            0.15
+            smoothX,
+            smoothAlpha
           );
-          const aimYaw = -selectedBin.group.position.x * 0.22;
           rt.hand.pivot.rotation.y = THREE.MathUtils.lerp(
             rt.hand.pivot.rotation.y,
-            aimYaw,
-            0.15
+            isPlaying ? -smoothX * 0.5 : 0,
+            smoothAlpha
           );
-        }
+          rt.hand.pivot.rotation.z = THREE.MathUtils.lerp(
+            rt.hand.pivot.rotation.z,
+            isPlaying ? -smoothX * 0.72 : 0,
+            smoothAlpha
+          );
 
-        if (rt.hand.throwAnim > 0.01) {
-          rt.hand.throwAnim = Math.max(0, rt.hand.throwAnim - dt * 4.2);
-          rt.hand.pivot.position.y =
-            0.56 + Math.sin(rt.hand.throwAnim * Math.PI) * 0.24;
-          rt.hand.pivot.rotation.x = -rt.hand.throwAnim * 0.32;
+          if (rt.hand.throwAnim > 0.01) {
+            rt.hand.throwAnim = Math.max(0, rt.hand.throwAnim - dt * 4.2);
+            rt.hand.pivot.position.y =
+              smoothY + Math.sin(rt.hand.throwAnim * Math.PI) * 0.22;
+            rt.hand.pivot.rotation.x = relPitch * 0.6 - rt.hand.throwAnim * 0.32;
+          } else {
+            rt.hand.pivot.position.y = THREE.MathUtils.lerp(
+              rt.hand.pivot.position.y,
+              smoothY,
+              smoothAlpha
+            );
+            rt.hand.pivot.rotation.x = THREE.MathUtils.lerp(
+              rt.hand.pivot.rotation.x,
+              relPitch * 0.6,
+              smoothAlpha
+            );
+          }
         } else {
-          rt.hand.pivot.position.y =
-            0.56 + Math.sin(elapsed * 2.4 + phaseOffset) * 0.025;
-          rt.hand.pivot.rotation.x = THREE.MathUtils.lerp(
-            rt.hand.pivot.rotation.x,
+          // Keyboard fallback: hand smoothly aims at selectedBin
+          const selectedBin = rt.bins[selectedBinIdx];
+          if (selectedBin) {
+            const targetHandX = selectedBin.group.position.x * 0.36;
+            rt.hand.pivot.position.x = THREE.MathUtils.lerp(
+              rt.hand.pivot.position.x,
+              targetHandX,
+              0.15
+            );
+            const aimYaw = -selectedBin.group.position.x * 0.22;
+            rt.hand.pivot.rotation.y = THREE.MathUtils.lerp(
+              rt.hand.pivot.rotation.y,
+              aimYaw,
+              0.15
+            );
+          }
+          rt.hand.pivot.rotation.z = THREE.MathUtils.lerp(
+            rt.hand.pivot.rotation.z,
             0,
             0.12
           );
+
+          if (rt.hand.throwAnim > 0.01) {
+            rt.hand.throwAnim = Math.max(0, rt.hand.throwAnim - dt * 4.2);
+            rt.hand.pivot.position.y =
+              0.56 + Math.sin(rt.hand.throwAnim * Math.PI) * 0.24;
+            rt.hand.pivot.rotation.x = -rt.hand.throwAnim * 0.32;
+          } else {
+            rt.hand.pivot.position.y =
+              0.56 + Math.sin(elapsed * 2.4 + phaseOffset) * 0.025;
+            rt.hand.pivot.rotation.x = THREE.MathUtils.lerp(
+              rt.hand.pivot.rotation.x,
+              0,
+              0.12
+            );
+          }
         }
 
         if (rt.heldTrashObj) {
@@ -1353,8 +2219,8 @@ export function PileTrashGameScreen({
         }
       };
 
-      updatePlayerRuntime(runtimeRef.current.p1, playerStateRef.current.p1, 0);
-      updatePlayerRuntime(runtimeRef.current.p2, playerStateRef.current.p2, 1.2);
+      updatePlayerRuntime("p1", runtimeRef.current.p1, playerStateRef.current.p1, 0);
+      updatePlayerRuntime("p2", runtimeRef.current.p2, playerStateRef.current.p2, 1.2);
 
       const w = container.clientWidth;
       const h = Math.max(1, container.clientHeight);
@@ -1476,7 +2342,7 @@ export function PileTrashGameScreen({
           </div>
         )}
 
-        {/* Middle-Right/Left: 2 Use Cards directly in game scene */}
+        {/* Middle-Right/Left: 2 Enlarged Use Cards sliding in from outer left/right edges */}
         <div
           className={`flex items-center gap-2 my-auto ${
             playerKey === "p1" ? "justify-start" : "justify-end"
@@ -1488,8 +2354,8 @@ export function PileTrashGameScreen({
               opacity: phase === "guide" || phase === "shuffling" ? 0 : 1,
               transform:
                 phase === "guide" || phase === "shuffling"
-                  ? `translate(${playerKey === "p1" ? "120px" : "-120px"}, -24px) scale(0.55) rotate(${
-                      playerKey === "p1" ? "12deg" : "-12deg"
+                  ? `translate(${playerKey === "p1" ? "-180px" : "180px"}, 0px) scale(0.7) rotate(${
+                      playerKey === "p1" ? "-10deg" : "10deg"
                     })`
                   : phase === "dealing"
                   ? "translate(0px, 0px) scale(1.06)"
@@ -1507,19 +2373,19 @@ export function PileTrashGameScreen({
                   title={`${card.title}: ${card.desc}`}
                   className="cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed transition-transform hover:scale-105 active:scale-95 flex flex-col items-center bg-transparent border-0 p-0"
                   style={{
-                    transform: isSelected ? "scale(1.08)" : "scale(0.95)",
+                    transform: isSelected ? "scale(1.1)" : "scale(0.96)",
                     filter: isSelected
-                      ? "drop-shadow(0 6px 0 rgba(91, 43, 44, 0.35))"
-                      : "drop-shadow(0 3px 0 rgba(91, 43, 44, 0.2))",
+                      ? "drop-shadow(0 8px 0 rgba(91, 43, 44, 0.35))"
+                      : "drop-shadow(0 4px 0 rgba(91, 43, 44, 0.2))",
                   }}
                 >
                   <img
                     src={card.image}
                     alt={card.title}
-                    className="w-20 h-28 object-contain"
+                    className="w-28 h-40 sm:w-32 sm:h-44 object-contain"
                   />
                   <span
-                    className="font-display font-extrabold text-[10px] leading-tight mt-0.5 px-1.5 py-0.5 rounded-full"
+                    className="font-display font-extrabold text-[11px] leading-tight mt-0.5 px-2 py-0.5 rounded-full"
                     style={{
                       backgroundColor: isSelected ? "#FF8C00" : "#FFF8EB",
                       color: isSelected ? "#FFFFFF" : "#5B2B2C",
@@ -1538,8 +2404,21 @@ export function PileTrashGameScreen({
           </div>
         </div>
 
-        {/* Interactive Bin Quick-Click Pills + Held Item Label */}
-        <div className="flex flex-col items-center gap-2.5 mb-1">
+        {/* Sisa Jatah Sampah Pill + Interactive Bin Quick-Click Pills */}
+        <div className="flex flex-col items-center gap-2 mb-1">
+          <div
+            className="font-display font-extrabold text-xs sm:text-sm px-3.5 py-1 rounded-full shadow-sm"
+            style={{
+              backgroundColor:
+                state.trashQueue.length === 0 ? "#E9F8E5" : "#FFF8EB",
+              color: state.trashQueue.length === 0 ? "#15803D" : "#5B2B2C",
+              border: "2.5px solid #FF8C00",
+            }}
+          >
+            {state.trashQueue.length === 0
+              ? "Semua Sampah Selesai!"
+              : `Sisa Sampah: ${state.trashQueue.length}`}
+          </div>
           <div className="pointer-events-auto flex items-center justify-center gap-1.5 sm:gap-2 flex-wrap">
             {state.binOrder.map((binIdx, slotIdx) => {
               const bin = BIN_CONFIGS[binIdx];
@@ -1755,6 +2634,121 @@ export function PileTrashGameScreen({
           );
         })}
       </div>
+
+      <button
+        type="button"
+        onClick={() => setSensorPanelOpen((v) => !v)}
+        aria-label="Pengaturan & data sensor"
+        className="cursor-pointer transition-transform hover:scale-105 active:scale-95 flex items-center justify-center font-display font-extrabold text-[11px] px-3"
+        style={{
+          position: "fixed",
+          top: 64,
+          right: 14,
+          zIndex: 45,
+          height: 30,
+          borderRadius: "9999px",
+          backgroundColor: sensorPanelOpen ? "#FF8C00" : "#FFF8EB",
+          border: "2.5px solid #5B2B2C",
+          color: sensorPanelOpen ? "#FFFFFF" : "#5B2B2C",
+          boxShadow: "0 3px 0 rgba(91, 43, 44, 0.18)",
+        }}
+      >
+        Sensor
+      </button>
+
+      {sensorPanelOpen && (
+        <div
+          className="fixed z-50 rounded-2xl p-3 font-display text-xs"
+          style={{
+            top: 100,
+            right: 14,
+            width: 280,
+            backgroundColor: "rgba(255, 248, 235, 0.96)",
+            border: "3px solid #5B2B2C",
+            color: "#5B2B2C",
+            boxShadow: "0 10px 24px rgba(91, 43, 44, 0.25)",
+          }}
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="font-extrabold">Kalibrasi Gerak</span>
+            <button
+              type="button"
+              onClick={() => resetHandPose()}
+              className="cursor-pointer font-bold px-2 py-0.5 rounded-lg"
+              style={{
+                backgroundColor: "#FF8C00",
+                color: "#FFFFFF",
+                border: "2px solid #5B2B2C",
+              }}
+            >
+              Reset Tengah (C)
+            </button>
+          </div>
+          {(["p1", "p2"] as const).map((pk) => {
+            const d = sensorDebug[pk];
+            const cfg = motionCfgUi[pk];
+            const label = pk === "p1" ? "PIPO-1 (Kiri)" : "PIPO-2 (Kanan)";
+            return (
+              <div
+                key={pk}
+                className="rounded-xl p-2 mb-1.5 last:mb-0"
+                style={{
+                  backgroundColor: "#FFFFFF",
+                  border: "2px solid #E5D4C0",
+                }}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-extrabold">{label}</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => startAutoMap(pk)}
+                      className="cursor-pointer font-bold px-1.5 py-0.5 rounded"
+                      style={{
+                        backgroundColor: savedMapsUi[pk] ? "#E5F5E1" : "#FF8C00",
+                        color: savedMapsUi[pk] ? "#15803D" : "#FFFFFF",
+                        border: `1.5px solid ${savedMapsUi[pk] ? "#5AA44E" : "#5B2B2C"}`,
+                        fontSize: 10,
+                      }}
+                    >
+                      {savedMapsUi[pk] ? "Arah OK" : "Atur Arah"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextInv = !cfg.invert;
+                        motionConfigRef.current[pk].invert = nextInv;
+                        setMotionCfgUi((prev) => ({
+                          ...prev,
+                          [pk]: { ...prev[pk], invert: nextInv },
+                        }));
+                      }}
+                      className="cursor-pointer font-bold px-1.5 py-0.5 rounded"
+                      style={{
+                        backgroundColor: cfg.invert ? "#FF8C00" : "#F5F5F5",
+                        color: cfg.invert ? "#FFFFFF" : "#5B2B2C",
+                        border: "1.5px solid #5B2B2C",
+                        fontSize: 10,
+                      }}
+                    >
+                      {cfg.invert ? "Terbalik" : "Normal"}
+                    </button>
+                  </div>
+                </div>
+                {d ? (
+                  <div className="font-mono text-[10px] text-[#7C5A48] leading-snug">
+                    {savedMapsUi[pk] ? `pos: ${d.tiltDeg.toFixed(0)}%` : `${d.tiltDeg.toFixed(0)}°`} | g: {d.gx.toFixed(0)}, {d.gy.toFixed(0)}, {d.gz.toFixed(0)}
+                    <br />
+                    a: {d.ax.toFixed(2)}, {d.ay.toFixed(2)}, {d.az.toFixed(2)}
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-[#9A8A80]">Belum ada data sensor</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       <button
         type="button"
@@ -2045,45 +3039,59 @@ export function PileTrashGameScreen({
               </div>
             </div>
 
-            {(!bleConnected.p1 || !bleConnected.p2) && (
-              <div className="flex flex-wrap items-center justify-center gap-2 mb-4">
-                {(["PIPO-1", "PIPO-2"] as const).map((slot) => {
-                  const isConn =
-                    slot === "PIPO-1" ? bleConnected.p1 : bleConnected.p2;
+            <div className="flex flex-wrap items-center justify-center gap-2 mb-4">
+              {(["PIPO-1", "PIPO-2"] as const).map((slot) => {
+                const pk: "p1" | "p2" = slot === "PIPO-1" ? "p1" : "p2";
+                const isConn = bleConnected[pk];
+                const isMapped = savedMapsUi[pk];
+                if (!isConn) {
                   return (
                     <button
                       key={slot}
                       type="button"
-                      disabled={isConn}
                       onClick={() => {
                         bleRef.current
                           ?.connect(slot)
                           .then(() => {
-                            setBleConnected((prev) => ({
-                              ...prev,
-                              [slot === "PIPO-1" ? "p1" : "p2"]: true,
-                            }));
+                            setBleConnected((prev) => ({ ...prev, [pk]: true }));
                           })
                           .catch(() => {});
                       }}
-                      className="cursor-pointer disabled:opacity-60 font-display font-bold text-xs px-3.5 py-1.5 rounded-xl"
+                      className="cursor-pointer font-display font-bold text-xs px-3.5 py-1.5 rounded-xl"
                       style={{
-                        backgroundColor: isConn ? "#E5F5E1" : "#FFFFFF",
-                        border: `2px solid ${isConn ? "#5AA44E" : "#5B2B2C"}`,
+                        backgroundColor: "#FFFFFF",
+                        border: "2px solid #5B2B2C",
                         color: "#5B2B2C",
                       }}
                     >
-                      {isConn ? `${slot} Terhubung` : `Hubungkan ${slot} (BLE)`}
+                      Hubungkan {slot} (BLE)
                     </button>
                   );
-                })}
-              </div>
-            )}
+                }
+                return (
+                  <button
+                    key={slot}
+                    type="button"
+                    onClick={() => startAutoMap(pk)}
+                    className="cursor-pointer font-display font-bold text-xs px-3.5 py-1.5 rounded-xl"
+                    style={{
+                      backgroundColor: isMapped ? "#E5F5E1" : "#FFEED2",
+                      border: `2px solid ${isMapped ? "#5AA44E" : "#FF8C00"}`,
+                      color: isMapped ? "#15803D" : "#8A4600",
+                    }}
+                  >
+                    {isMapped
+                      ? `${slot}: Arah OK (Ulang)`
+                      : `Atur Arah ${slot} (3s)`}
+                  </button>
+                );
+              })}
+            </div>
 
             <button
               type="button"
               onClick={() => {
-                playTone("confirm", muted);
+                playSfx("ui_confirm", muted, 0.7);
                 startShuffleSequence();
               }}
               className="cursor-pointer transition-transform hover:scale-105 active:scale-95 font-display font-extrabold px-8 py-3 rounded-2xl text-white text-lg"
@@ -2093,7 +3101,7 @@ export function PileTrashGameScreen({
                 boxShadow: "0 5px 0 rgba(91, 43, 44, 0.25)",
               }}
             >
-              Kocok Kartu & Mulai!
+              Kocok Kartu & Mulai! (2x Tap Gelang)
             </button>
           </div>
         </div>
@@ -2275,7 +3283,7 @@ export function PileTrashGameScreen({
                   fontSize: 17,
                 }}
               >
-                <RotateCcw className="w-5 h-5" /> Ronde Berikutnya
+                <RotateCcw className="w-5 h-5" /> Ronde Berikutnya (1x Tap)
               </button>
               <button
                 type="button"
@@ -2290,8 +3298,156 @@ export function PileTrashGameScreen({
                   fontSize: 15,
                 }}
               >
-                Kembali ke Lobby
+                Kembali ke Lobby (2x Tap)
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Opponent Attack Effect Overlay (flashes on target player's half of the screen) */}
+      {opponentHitFx && (
+        <div
+          key={`hitfx-${opponentHitFx.id}`}
+          className="pointer-events-none fixed top-0 bottom-0 z-40 flex items-start justify-center pt-20 animate-pop-in"
+          style={{
+            left: opponentHitFx.targetKey === "p1" ? 0 : "50%",
+            width: "50%",
+            boxShadow: `inset 0 0 0 8px ${opponentHitFx.color}, inset 0 0 48px ${opponentHitFx.color}66`,
+          }}
+        >
+          <span
+            className="font-display font-extrabold text-sm sm:text-base px-4 py-1.5 rounded-full text-white shadow-lg"
+            style={{
+              backgroundColor: opponentHitFx.color,
+              border: "3px solid #5B2B2C",
+            }}
+          >
+            TERKENA: {opponentHitFx.label}!
+          </span>
+        </div>
+      )}
+
+      {/* Center Card Showcase Overlay when a player activates a card */}
+      {cardShowcase && (
+        <div
+          key={`showcase-${cardShowcase.id}`}
+          className="pointer-events-none fixed left-0 right-0 z-50 flex items-center justify-center"
+          style={{ top: "13%" }}
+        >
+          <div
+            className="animate-pop-in flex flex-col items-center text-center px-5 py-3 shadow-2xl"
+            style={{
+              borderRadius: 24,
+              backgroundColor: "#FFF8EB",
+              border: `4px solid ${cardShowcase.card.accent}`,
+              boxShadow: "0 14px 32px rgba(91, 43, 44, 0.35)",
+              maxWidth: 260,
+            }}
+          >
+            <span
+              className="font-display text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full text-white mb-1.5"
+              style={{ backgroundColor: cardShowcase.card.accent }}
+            >
+              {cardShowcase.actorName} Pakai Kartu!
+            </span>
+            <img
+              src={cardShowcase.card.image}
+              alt={cardShowcase.card.title}
+              className="w-24 h-32 object-contain drop-shadow-md"
+            />
+            <h3 className="font-display text-base font-extrabold text-[#5B2B2C] mt-1">
+              {cardShowcase.card.title}
+            </h3>
+            <p className="font-display text-xs font-bold text-[#8A4600] mt-0.5">
+              {cardShowcase.card.desc}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* 3-Step Auto-Map Overlay (Tengah -> Kiri -> Kanan) */}
+      {mapWizard && (
+        <div className="pointer-events-none fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div
+            className="animate-pop-in flex flex-col items-center text-center px-7 py-5 shadow-2xl"
+            style={{
+              borderRadius: 26,
+              backgroundColor: "#FFF8EB",
+              border: "4px solid #FF8C00",
+              maxWidth: 380,
+              width: "100%",
+            }}
+          >
+            <span className="font-display text-xs font-extrabold uppercase tracking-wider text-[#B57128]">
+              Atur Arah {mapWizard.pk === "p1" ? "PIPO-1 (Kiri)" : "PIPO-2 (Kanan)"}
+            </span>
+            <h3 className="font-display text-2xl font-extrabold text-[#FF8C00] mt-1">
+              {mapWizard.step === "center"
+                ? "1/3: Tahan di TENGAH"
+                : mapWizard.step === "left"
+                ? "2/3: Miringkan ke KIRI"
+                : "3/3: Miringkan ke KANAN"}
+            </h3>
+            <p className="font-display text-xs font-semibold text-[#8A4600] mt-1">
+              Tahan posisi gelang sampai bar penuh...
+            </p>
+            <div
+              className="w-full h-3 rounded-full overflow-hidden mt-4"
+              style={{ backgroundColor: "#FFEED2", border: "2px solid #5B2B2C" }}
+            >
+              <div
+                className="h-full transition-all duration-75"
+                style={{
+                  width: `${Math.round(mapWizard.progress * 100)}%`,
+                  backgroundColor: "#FF8C00",
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {mapNotice && !mapWizard && (
+        <div className="pointer-events-none fixed top-20 left-0 right-0 z-[60] flex justify-center px-4">
+          <div
+            className="animate-pop-in font-display font-extrabold text-xs sm:text-sm px-4 py-2 rounded-full shadow-lg"
+            style={{
+              backgroundColor: "#FFF8EB",
+              border: "3px solid #FF8C00",
+              color: "#5B2B2C",
+            }}
+          >
+            {mapNotice}
+          </div>
+        </div>
+      )}
+
+      {/* 3-Second Hand Centering Overlay before gameplay starts */}
+      {phase === "centering" && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none"
+          style={{ backgroundColor: "rgba(91, 43, 44, 0.35)", backdropFilter: "blur(3px)" }}
+        >
+          <div
+            className="animate-pop-in flex flex-col items-center text-center px-8 py-6 shadow-xl"
+            style={{
+              borderRadius: 28,
+              backgroundColor: "#FFF8EB",
+              border: "4px dashed #FF8C00",
+              maxWidth: 420,
+            }}
+          >
+            <span className="font-display text-sm font-extrabold uppercase tracking-wider text-[#B57128]">
+              Persiapan Tangan
+            </span>
+            <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-[#FF8C00] mt-1">
+              Posisikan Tangan di Tengah!
+            </h2>
+            <p className="font-display text-sm font-semibold text-[#8A4600] mt-1">
+              Luruskan tangan ke depan, posisi netral dikunci otomatis...
+            </p>
+            <div className="font-display text-6xl font-extrabold text-[#FF8C00] mt-3 leading-none">
+              {centerCountdown}
             </div>
           </div>
         </div>

@@ -15,7 +15,11 @@ import { ObjectionSetupScreen } from "./ObjectionSetupScreen";
 import { ObjectionGameScreen } from "./ObjectionGameScreen";
 import { PileTrashGameScreen } from "./PileTrashGameScreen";
 import { OnboardingStep, PlayerProfile } from "@/lib/types";
-import { CalibrationResult, loadCalibrationData } from "@/lib/pipo-ble";
+import {
+  CalibrationResult,
+  getSharedPipoBle,
+  loadCalibrationData,
+} from "@/lib/pipo-ble";
 import { auth } from "@/lib/firebase";
 import {
   fetchPlayerProfile,
@@ -196,8 +200,17 @@ export function PipoSwooshApp() {
     }
 
     void restoreSession();
+    const ble = getSharedPipoBle();
+    void ble.autoReconnect();
+    const onWake = () => {
+      if (!document.hidden) void ble.autoReconnect();
+    };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
     };
   }, []);
 

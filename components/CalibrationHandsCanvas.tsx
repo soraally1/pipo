@@ -87,7 +87,9 @@ export function CalibrationHandsCanvas({
     zeroed,
     axisState,
   });
-  stateRef.current = { step, leftConnected, rightConnected, zeroed, axisState };
+  useEffect(() => {
+    stateRef.current = { step, leftConnected, rightConnected, zeroed, axisState };
+  }, [step, leftConnected, rightConnected, zeroed, axisState]);
 
   const handsRef = useRef<{ left: LoadedHand | null; right: LoadedHand | null }>({
     left: null,
@@ -351,7 +353,7 @@ export function CalibrationHandsCanvas({
     };
 
     // Animation loop — updates Three.js transforms directly (0 React state updates/sec)
-    const clock = new THREE.Clock();
+    let lastFrameMs = performance.now();
     let elapsed = 0;
     let particleCursor = 0;
     const orientationState = {
@@ -363,7 +365,9 @@ export function CalibrationHandsCanvas({
       if (disposed) return;
       rafId = requestAnimationFrame(animate);
 
-      const dt = Math.min(clock.getDelta(), 0.05);
+      const nowMs = performance.now();
+      const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.05);
+      lastFrameMs = nowMs;
       elapsed += dt;
 
       for (const m of mixers) {

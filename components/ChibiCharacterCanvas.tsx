@@ -48,7 +48,9 @@ export function ChibiCharacterCanvas({
         powerPreference: "high-performance",
       });
     } catch {
-      setFailed(true);
+      Promise.resolve().then(() => {
+        if (!disposed) setFailed(true);
+      });
       return;
     }
 
@@ -158,13 +160,15 @@ export function ChibiCharacterCanvas({
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(container);
 
-    const clock = new THREE.Clock();
+    let lastFrameMs = performance.now();
     let elapsed = 0;
 
     const animate = () => {
       if (disposed) return;
       rafId = requestAnimationFrame(animate);
-      const dt = Math.min(clock.getDelta(), 0.05);
+      const nowMs = performance.now();
+      const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.05);
+      lastFrameMs = nowMs;
       elapsed += dt;
 
       if (mixer) {

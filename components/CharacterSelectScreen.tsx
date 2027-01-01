@@ -1,7 +1,12 @@
 "use client";
 
-import React from "react";
-import { LogOut } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Bluetooth, BluetoothConnected, LogOut } from "lucide-react";
+import {
+  getSharedPipoBle,
+  isWebBluetoothSupported,
+  loadCalibrationData,
+} from "@/lib/pipo-ble";
 
 export type SelectedCharacterId = "dirga" | "nita";
 
@@ -137,8 +142,119 @@ export function CharacterSelectScreen({
   onSelectCharacter,
   onLogout,
 }: CharacterSelectScreenProps) {
+  const [highlighted, setHighlighted] = useState<SelectedCharacterId>("dirga");
+  const [bleConnected, setBleConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const highlightedRef = useRef<SelectedCharacterId>("dirga");
+  highlightedRef.current = highlighted;
+  const lastActionRef = useRef(0);
+  const prevTouchRef = useRef(false);
+
+  useEffect(() => {
+    const ble = getSharedPipoBle();
+    const syncConn = () => {
+      const st = ble.getConnectionState();
+      setBleConnected(st.leftConnected || st.rightConnected);
+    };
+    syncConn();
+
+    const threshold = loadCalibrationData()?.threshold ?? 1.45;
+
+    const unsubConn = ble.subscribeConnection((st) => {
+      setBleConnected(st.leftConnected || st.rightConnected);
+    });
+
+    const unsubData = ble.subscribeData((slot, sample) => {
+      const now = Date.now();
+      const mag = Math.sqrt(
+        sample.ax * sample.ax +
+          sample.ay * sample.ay +
+          (sample.az - 1) * (sample.az - 1)
+      );
+
+      // Touch edge or strong swoosh confirms highlighted character
+      const touchJustPressed = sample.touch && !prevTouchRef.current;
+      prevTouchRef.current = sample.touch;
+
+      if (now - lastActionRef.current > 500) {
+        if (touchJustPressed || mag > Math.max(threshold, 1.35)) {
+          lastActionRef.current = now;
+          void ble.sendCommand(slot, "HAPTIC:ms:140");
+          onSelectCharacter(highlightedRef.current);
+          return;
+        }
+        if (
+          (sample.ax < -0.45 || sample.gy < -45) &&
+          highlightedRef.current !== "dirga"
+        ) {
+          lastActionRef.current = now;
+          highlightedRef.current = "dirga";
+          setHighlighted("dirga");
+          void ble.sendCommand(slot, "HAPTIC:ms:60");
+        } else if (
+          (sample.ax > 0.45 || sample.gy > 45) &&
+          highlightedRef.current !== "nita"
+        ) {
+          lastActionRef.current = now;
+          highlightedRef.current = "nita";
+          setHighlighted("nita");
+          void ble.sendCommand(slot, "HAPTIC:ms:60");
+        }
+      }
+    });
+
+    return () => {
+      unsubConn();
+      unsubData();
+    };
+  }, [onSelectCharacter]);
+
+  const handleQuickConnect = async () => {
+    if (!isWebBluetoothSupported() || connecting) return;
+    setConnecting(true);
+    try {
+      await getSharedPipoBle().connect("PIPO-1");
+    } catch {
+      // User cancelled or BLE unavailable
+    } finally {
+      setConnecting(false);
+    }
+  };
+
   return (
     <main className="relative h-screen w-screen bg-white overflow-hidden flex items-center justify-center select-none">
+      {/* Quick BLE status / connect pill */}
+      {isWebBluetoothSupported() && (
+        <button
+          type="button"
+          onClick={() => void handleQuickConnect()}
+          disabled={connecting}
+          className="inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 font-display text-xs sm:text-sm font-bold transition-colors cursor-pointer shadow-sm"
+          style={{
+            position: "fixed",
+            bottom: 20,
+            right: 20,
+            zIndex: 40,
+            backgroundColor: bleConnected ? "#E9F8E5" : "#FFF8EC",
+            color: bleConnected ? "#15803D" : "#FF8C00",
+            border: bleConnected
+              ? "2px solid #22C55E"
+              : "2px solid rgba(255,140,0,0.65)",
+          }}
+        >
+          {bleConnected ? (
+            <>
+              <BluetoothConnected className="w-4 h-4" />
+              PIPO Aktif · Ayun Kiri/Kanan &amp; Sentuh
+            </>
+          ) : (
+            <>
+              <Bluetooth className="w-4 h-4" />
+              {connecting ? "Menghubungkan..." : "Hubungkan Gelang PIPO"}
+            </>
+          )}
+        </button>
+      )}
       {onLogout && (
         <button
           type="button"
@@ -210,11 +326,19 @@ export function CharacterSelectScreen({
           <img
             src="/assets/boychara-1.webp"
             alt="Dirga"
-            className="pointer-events-auto cursor-pointer absolute left-[5.5%] top-[10%] w-[45.5%] h-auto z-10 transition-transform duration-300 group-hover:scale-[1.03]"
+            className={`pointer-events-auto cursor-pointer absolute left-[5.5%] top-[10%] w-[45.5%] h-auto z-10 transition-transform duration-300 group-hover:scale-[1.03] ${
+              bleConnected && highlighted === "dirga" ? "scale-[1.05]" : ""
+            }`}
           />
 
           {/* Kartu krem Dirga */}
-          <div className="pointer-events-auto cursor-pointer absolute left-[7.5%] top-[65%] w-[35.5%] h-[28%] rotate-[6.5deg] rounded-[clamp(16px,2.1vw,30px)] border-[clamp(2px,0.28vw,4px)] border-dashed border-[#FF8C00] bg-[#FFEED2] px-[2.4%] pt-[5.4%] pb-[2%] text-left z-20 transition-all duration-300 group-hover:scale-[1.03] group-hover:shadow-md">
+          <div
+            className={`pointer-events-auto cursor-pointer absolute left-[7.5%] top-[65%] w-[35.5%] h-[28%] rotate-[6.5deg] rounded-[clamp(16px,2.1vw,30px)] border-[clamp(2px,0.28vw,4px)] border-dashed border-[#FF8C00] bg-[#FFEED2] px-[2.4%] pt-[5.4%] pb-[2%] text-left z-20 transition-all duration-300 group-hover:scale-[1.03] group-hover:shadow-md ${
+              bleConnected && highlighted === "dirga"
+                ? "scale-[1.05] ring-4 ring-[#FF8C00]/50 shadow-lg"
+                : ""
+            }`}
+          >
             {/* Nama DIRGA melengkung menimpa garis atas kartu & bawah seragam */}
             <div className="absolute -top-[34%] left-1/2 -translate-x-1/2 w-[90%] z-30">
               <CurvedName text="DIRGA" id="curve-dirga" curve="arch" />
@@ -246,11 +370,19 @@ export function CharacterSelectScreen({
           <img
             src="/assets/girlchara-1.webp"
             alt="Nita"
-            className="pointer-events-auto cursor-pointer absolute left-[48%] top-[10.5%] w-[50%] h-auto rotate-[2.5deg] z-10 transition-transform duration-300 group-hover:scale-[1.03]"
+            className={`pointer-events-auto cursor-pointer absolute left-[48%] top-[10.5%] w-[50%] h-auto rotate-[2.5deg] z-10 transition-transform duration-300 group-hover:scale-[1.03] ${
+              bleConnected && highlighted === "nita" ? "scale-[1.05]" : ""
+            }`}
           />
 
           {/* Kartu krem Nita */}
-          <div className="pointer-events-auto cursor-pointer absolute left-[57%] top-[65%] w-[35.5%] h-[28%] -rotate-[10deg] rounded-[clamp(16px,2.1vw,30px)] border-[clamp(2px,0.28vw,4px)] border-dashed border-[#FF8C00] bg-[#FFEED2] px-[2.4%] pt-[5.4%] pb-[2%] text-left z-20 transition-all duration-300 group-hover:scale-[1.03] group-hover:shadow-md">
+          <div
+            className={`pointer-events-auto cursor-pointer absolute left-[57%] top-[65%] w-[35.5%] h-[28%] -rotate-[10deg] rounded-[clamp(16px,2.1vw,30px)] border-[clamp(2px,0.28vw,4px)] border-dashed border-[#FF8C00] bg-[#FFEED2] px-[2.4%] pt-[5.4%] pb-[2%] text-left z-20 transition-all duration-300 group-hover:scale-[1.03] group-hover:shadow-md ${
+              bleConnected && highlighted === "nita"
+                ? "scale-[1.05] ring-4 ring-[#FF8C00]/50 shadow-lg"
+                : ""
+            }`}
+          >
             {/* Nama NITA melengkung menimpa garis atas kartu & bawah seragam */}
             <div className="absolute -top-[34%] left-1/2 -translate-x-1/2 w-[88%] z-30">
               <CurvedName text="NITA" id="curve-nita" curve="dip" />

@@ -1,9 +1,14 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { ArrowLeft, Check, Play } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { ArrowLeft, Bluetooth, BluetoothConnected, Check, Play } from "lucide-react";
 import { ChibiCharacterCanvas } from "./ChibiCharacterCanvas";
 import { SelectedCharacterId } from "./CharacterSelectScreen";
+import {
+  BandSlot,
+  getSharedPipoBle,
+  isWebBluetoothSupported,
+} from "@/lib/pipo-ble";
 
 interface ObjectionSetupScreenProps {
   gameTitle?: string;
@@ -43,12 +48,109 @@ export function ObjectionSetupScreen({
 }: ObjectionSetupScreenProps) {
   const [p1Ready, setP1Ready] = useState(false);
   const [p2Ready, setP2Ready] = useState(false);
+  const [bleConn, setBleConn] = useState({ leftConnected: false, rightConnected: false });
+  const [connectingSlot, setConnectingSlot] = useState<BandSlot | null>(null);
 
   const p1Character: SelectedCharacterId = playerCharacter;
   const p2Character: SelectedCharacterId =
     playerCharacter === "dirga" ? "nita" : "dirga";
 
   const bothReady = p1Ready && p2Ready;
+  const readyRef = useRef({ p1Ready, p2Ready });
+  readyRef.current = { p1Ready, p2Ready };
+
+  // Motion controller support (PIPO-1 = Player 1, PIPO-2 = Player 2)
+  useEffect(() => {
+    const ble = getSharedPipoBle();
+    setBleConn(ble.getConnectionState());
+
+    const mountedAt = Date.now();
+    const lastTrigger: Record<BandSlot, number> = {
+      "PIPO-1": 0,
+      "PIPO-2": 0,
+    };
+    const lastTouchAt: Record<BandSlot, number> = {
+      "PIPO-1": 0,
+      "PIPO-2": 0,
+    };
+    const prevTouch: Record<BandSlot, boolean> = {
+      "PIPO-1": false,
+      "PIPO-2": false,
+    };
+
+    const unsubConn = ble.subscribeConnection((st) => {
+      setBleConn({
+        leftConnected: st.leftConnected,
+        rightConnected: st.rightConnected,
+      });
+    });
+
+    const unsubData = ble.subscribeData((slot, sample) => {
+      const now = Date.now();
+      const touchEdge = sample.touch && !prevTouch[slot];
+      prevTouch[slot] = sample.touch;
+
+      // Abaikan paket awal 600ms setelah masuk lobby agar tidak langsung auto-ready
+      if (now - mountedAt < 600) return;
+
+      // 2x tap cepat (< 450ms) pada salah satu gelang = langsung START saat keduanya Ready!
+      if (touchEdge) {
+        if (now - lastTouchAt[slot] < 450) {
+          lastTouchAt[slot] = 0;
+          const cur = readyRef.current;
+          if (cur.p1Ready && cur.p2Ready) {
+            void ble.sendCommand(slot, "HAPTIC:ms:160");
+            onStartGame({
+              p1Ready: true,
+              p2Ready: true,
+              p1Character,
+              p2Character,
+            });
+            return;
+          }
+        } else {
+          lastTouchAt[slot] = now;
+        }
+      }
+
+      if (now - lastTrigger[slot] < 700) return;
+
+      // Hitung percepatan dinamis murni (selalu ~0g saat diam di sudut miring apa pun)
+      const totalAccel = Math.sqrt(
+        sample.ax * sample.ax + sample.ay * sample.ay + sample.az * sample.az
+      );
+      const dynamicAccel = Math.abs(totalAccel - 1.0);
+
+      // Hanya trigger saat sensor sentuh TTP223 disentuh ATAU ayunan/ketukan nyata (> 0.95g)
+      if (!touchEdge && dynamicAccel < 0.95) return;
+
+      lastTrigger[slot] = now;
+      void ble.sendCommand(slot, "HAPTIC:ms:120");
+
+      if (slot === "PIPO-1") {
+        setP1Ready((v) => !v);
+      } else {
+        setP2Ready((v) => !v);
+      }
+    });
+
+    return () => {
+      unsubConn();
+      unsubData();
+    };
+  }, [onStartGame, p1Character, p2Character]);
+
+  const handleQuickConnect = async (slot: BandSlot) => {
+    if (!isWebBluetoothSupported() || connectingSlot) return;
+    setConnectingSlot(slot);
+    try {
+      await getSharedPipoBle().connect(slot);
+    } catch {
+      // User cancelled or BLE unavailable
+    } finally {
+      setConnectingSlot(null);
+    }
+  };
 
   // Shortcut keyboard untuk demo cepat (1/A = P1, 2/L = P2, Enter = Mulai saat keduanya siap)
   useEffect(() => {
@@ -243,8 +345,8 @@ export function ObjectionSetupScreen({
         })}
       </section>
 
-      {/* Tombol Mulai saat kedua pemain sudah Ready */}
-      <footer className="w-full flex items-center justify-center shrink-0" style={{ minHeight: 58 }}>
+      {/* Tombol Mulai + status koneksi BLE PIPO-1 & PIPO-2 */}
+      <footer className="w-full flex flex-col items-center justify-center gap-2 shrink-0" style={{ minHeight: 74 }}>
         {bothReady ? (
           <button
             type="button"
@@ -270,9 +372,45 @@ export function ObjectionSetupScreen({
             className="font-display font-semibold text-sm text-center"
             style={{ color: "#C48445" }}
           >
-            Klik <strong>Tap Ur Swoosh!</strong> pada Player 1 dan Player 2
-            untuk bersiap
+            Sentuh logo / ayun gelang <strong>PIPO-1</strong> &amp; <strong>PIPO-2</strong> atau klik <strong>Tap Ur Swoosh!</strong> untuk bersiap
           </p>
+        )}
+
+        {isWebBluetoothSupported() && (
+          <div className="flex items-center gap-2">
+            {(["PIPO-1", "PIPO-2"] as BandSlot[]).map((slot) => {
+              const connected =
+                slot === "PIPO-1" ? bleConn.leftConnected : bleConn.rightConnected;
+              const busy = connectingSlot === slot;
+              return (
+                <button
+                  key={slot}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleQuickConnect(slot)}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-display text-xs font-bold cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: connected ? "#E9F8E5" : "#FFF8EC",
+                    color: connected ? "#15803D" : "#FF8C00",
+                    border: connected
+                      ? "1.5px solid #22C55E"
+                      : "1.5px solid rgba(255,140,0,0.6)",
+                  }}
+                >
+                  {connected ? (
+                    <>
+                      <BluetoothConnected className="w-3.5 h-3.5" /> {slot}: Terhubung
+                    </>
+                  ) : (
+                    <>
+                      <Bluetooth className="w-3.5 h-3.5" />{" "}
+                      {busy ? `Menghubungkan ${slot}...` : `Hubungkan ${slot}`}
+                    </>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         )}
       </footer>
     </main>

@@ -20,6 +20,7 @@ import {
   BandSlot,
   CalibrationResult,
   createZeroSample,
+  getSharedPipoBle,
   isWebBluetoothSupported,
   PipoBleManager,
   saveCalibrationData,
@@ -95,6 +96,15 @@ export function CalibrationScreen({
   const swingPowerRef = useRef(0);
   const peakAccelRef = useRef(0);
   const touchHoldStartRef = useRef<number | null>(null);
+  const prevTouchRef = useRef<Record<BandSlot, boolean>>({
+    "PIPO-1": false,
+    "PIPO-2": false,
+  });
+  const lastTapAtRef = useRef<Record<BandSlot, number>>({
+    "PIPO-1": 0,
+    "PIPO-2": 0,
+  });
+  const doubleTapHandlerRef = useRef<((slot: BandSlot) => void) | null>(null);
   const stepRef = useRef(step);
   stepRef.current = step;
   const axisStateRef = useRef(axisState);
@@ -110,102 +120,126 @@ export function CalibrationScreen({
     }, 2200);
   }, []);
 
-  // Initialize BLE manager once
+  // Attach to the shared app-wide BLE singleton (never disconnects on unmount!)
   useEffect(() => {
-    const manager = new PipoBleManager({
-      onData: (slot, raw) => {
-        packetCountRef.current += 1;
-        // ESP32 firmware already subtracts its NVS calibration offsets before sending!
-        const calibrated: SensorSample = raw;
-
-        if (slot === "PIPO-1") {
-          sensorRef.current.left = calibrated;
-        } else {
-          sensorRef.current.right = calibrated;
-        }
-
-        // Step 3: Detect axis gestures directly at full ~66 Hz (no missed peaks, updates React only on flip)
-        if (stepRef.current === 3) {
-          const curAxis = axisStateRef.current;
-          const hitRight =
-            !curAxis.right &&
-            (calibrated.ax > 0.35 || calibrated.ay > 0.35 || calibrated.gy > 35);
-          const hitLeft =
-            !curAxis.left &&
-            (calibrated.ax < -0.35 || calibrated.ay < -0.35 || calibrated.gy < -35);
-          const hitRotate =
-            !curAxis.rotate &&
-            (Math.abs(calibrated.gz) > 35 || Math.abs(calibrated.gx) > 40);
-
-          if (hitRight || hitLeft || hitRotate) {
-            const nextAxis: AxisCheckState = {
-              right: curAxis.right || hitRight,
-              left: curAxis.left || hitLeft,
-              rotate: curAxis.rotate || hitRotate,
-            };
-            axisStateRef.current = nextAxis;
-            setAxisState(nextAxis);
-            manager.sendCommand(slot, "HAPTIC:ms:80");
-          }
-        }
-
-        // Compute dynamic acceleration magnitude for Step 4
-        const mag = Math.sqrt(
-          calibrated.ax * calibrated.ax +
-            calibrated.ay * calibrated.ay +
-            (calibrated.az - 1) * (calibrated.az - 1)
-        );
-        const norm = Math.min(1, mag / 3.2);
-        swingPowerRef.current = Math.max(swingPowerRef.current * 0.85, norm);
-        if (mag > peakAccelRef.current) {
-          peakAccelRef.current = mag;
-        }
-
-        // Hardware touch-hold (2s) re-center trigger
-        if (raw.touch) {
-          if (touchHoldStartRef.current === null) {
-            touchHoldStartRef.current = Date.now();
-          } else if (Date.now() - touchHoldStartRef.current >= 2000) {
-            touchHoldStartRef.current = null;
-            offsetsRef.current[slot] = {
-              ax: raw.ax,
-              ay: raw.ay,
-              az: raw.az - 1,
-              gx: raw.gx,
-              gy: raw.gy,
-              gz: raw.gz,
-            };
-            manager.sendCommand(slot, "CAL_START");
-            manager.sendCommand(slot, "HAPTIC:ms:180");
-          }
-        } else {
-          touchHoldStartRef.current = null;
-        }
-      },
-      onEvent: (slot, evt) => {
-        if (evt === "CAL_DONE") {
-          setZeroed(true);
-          setCountdown(null);
-          showHaptic(`${slot}: Kalibrasi selesai (CAL_DONE)`);
-        } else if (evt === "CAL_ERR") {
-          setBleError(
-            `${slot}: Sensor MPU6050 tidak terdeteksi (CAL_ERR). Periksa perangkat lalu coba lagi.`
-          );
-          setCountdown(null);
-        }
-      },
-      onDisconnect: (slot) => {
-        if (slot === "PIPO-1") setLeftConnected(false);
-        else setRightConnected(false);
-        setDisconnectedSlot(slot);
-      },
-    });
+    const manager = getSharedPipoBle();
     bleRef.current = manager;
 
+    const initialConn = manager.getConnectionState();
+    setLeftConnected(initialConn.leftConnected);
+    setRightConnected(initialConn.rightConnected);
+
+    const unsubData = manager.subscribeData((slot, raw) => {
+      packetCountRef.current += 1;
+      // ESP32 firmware already subtracts its NVS calibration offsets before sending!
+      const calibrated: SensorSample = raw;
+
+      if (slot === "PIPO-1") {
+        sensorRef.current.left = calibrated;
+      } else {
+        sensorRef.current.right = calibrated;
+      }
+
+      // Step 3: Detect axis gestures directly at full ~66 Hz (no missed peaks, updates React only on flip)
+      if (stepRef.current === 3) {
+        const curAxis = axisStateRef.current;
+        const hitRight =
+          !curAxis.right &&
+          (calibrated.ax > 0.35 || calibrated.ay > 0.35 || calibrated.gy > 35);
+        const hitLeft =
+          !curAxis.left &&
+          (calibrated.ax < -0.35 || calibrated.ay < -0.35 || calibrated.gy < -35);
+        const hitRotate =
+          !curAxis.rotate &&
+          (Math.abs(calibrated.gz) > 35 || Math.abs(calibrated.gx) > 40);
+
+        if (hitRight || hitLeft || hitRotate) {
+          const nextAxis: AxisCheckState = {
+            right: curAxis.right || hitRight,
+            left: curAxis.left || hitLeft,
+            rotate: curAxis.rotate || hitRotate,
+          };
+          axisStateRef.current = nextAxis;
+          setAxisState(nextAxis);
+          manager.sendCommand(slot, "HAPTIC:ms:80");
+        }
+      }
+
+      // Compute dynamic acceleration magnitude for Step 4
+      const mag = Math.sqrt(
+        calibrated.ax * calibrated.ax +
+          calibrated.ay * calibrated.ay +
+          (calibrated.az - 1) * (calibrated.az - 1)
+      );
+      const norm = Math.min(1, mag / 3.2);
+      swingPowerRef.current = Math.max(swingPowerRef.current * 0.85, norm);
+      if (mag > peakAccelRef.current) {
+        peakAccelRef.current = mag;
+      }
+
+      // Double-tap (< 450ms) pada salah satu gelang = OK / Lanjut / Mulai Main
+      const prevT = prevTouchRef.current[slot];
+      const touchEdge = raw.touch && !prevT;
+      prevTouchRef.current[slot] = raw.touch;
+      if (touchEdge) {
+        const now = Date.now();
+        if (now - lastTapAtRef.current[slot] < 450) {
+          lastTapAtRef.current[slot] = 0;
+          doubleTapHandlerRef.current?.(slot);
+        } else {
+          lastTapAtRef.current[slot] = now;
+        }
+      }
+
+      // Hardware touch-hold (2s) re-center trigger
+      if (raw.touch) {
+        if (touchHoldStartRef.current === null) {
+          touchHoldStartRef.current = Date.now();
+        } else if (Date.now() - touchHoldStartRef.current >= 2000) {
+          touchHoldStartRef.current = null;
+          offsetsRef.current[slot] = {
+            ax: raw.ax,
+            ay: raw.ay,
+            az: raw.az - 1,
+            gx: raw.gx,
+            gy: raw.gy,
+            gz: raw.gz,
+          };
+          manager.sendCommand(slot, "CAL_START");
+          manager.sendCommand(slot, "HAPTIC:ms:180");
+        }
+      } else {
+        touchHoldStartRef.current = null;
+      }
+    });
+
+    const unsubEvent = manager.subscribeEvent((slot, evt) => {
+      if (evt === "CAL_DONE") {
+        setZeroed(true);
+        setCountdown(null);
+        showHaptic(`${slot}: Kalibrasi selesai (CAL_DONE)`);
+      } else if (evt === "CAL_ERR") {
+        setBleError(
+          `${slot}: Sensor MPU6050 tidak terdeteksi (CAL_ERR). Periksa perangkat lalu coba lagi.`
+        );
+        setCountdown(null);
+      }
+    });
+
+    const unsubConn = manager.subscribeConnection((conn) => {
+      setLeftConnected(conn.leftConnected);
+      setRightConnected(conn.rightConnected);
+      if (conn.disconnectedSlot) {
+        setDisconnectedSlot(conn.disconnectedSlot);
+      }
+    });
+
     return () => {
-      manager.disconnectAll();
+      unsubData();
+      unsubEvent();
+      unsubConn();
     };
-  }, []);
+  }, [showHaptic]);
 
   // Connect a BLE band
   const handleConnectBand = async (slot: BandSlot) => {
@@ -396,6 +430,24 @@ export function CalibrationScreen({
     };
     saveCalibrationData(result);
     onComplete(result);
+  };
+
+  // Wire double-tap (2x tap < 450ms) on either PIPO-1 or PIPO-2 to OK / Lanjut / Mulai Main
+  doubleTapHandlerRef.current = (slot) => {
+    void bleRef.current?.sendCommand(slot, "HAPTIC:ms:120");
+    if (step === 1 && anyConnected) {
+      setStep(2);
+    } else if (step === 2) {
+      if (!zeroed && countdown === null) startZeroingCountdown();
+      else if (zeroed) setStep(3);
+    } else if (step === 3 && allAxisPassed) {
+      setStep(4);
+    } else if (step === 4) {
+      if (swingCountdown === null && !swingDone) startSwingWindow();
+      else if (swingDone) setStep(5);
+    } else if (step === 5) {
+      handleFinishCalibration();
+    }
   };
 
   const handleRestartCalibration = () => {
